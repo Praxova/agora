@@ -16,11 +16,13 @@ from agora.providers.base import (
     ToolResult,
 )
 from agora.providers.ollama_provider import OllamaProvider
+from agora.providers.openai_compatible import OpenAICompatibleProvider
 
 __all__ = [
     "AnthropicProvider",
     "LLMProvider",
     "OllamaProvider",
+    "OpenAICompatibleProvider",
     "ProviderConfig",
     "StreamEvent",
     "StreamEventType",
