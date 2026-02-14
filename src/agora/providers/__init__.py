@@ -15,10 +15,12 @@ from agora.providers.base import (
     ToolDefinition,
     ToolResult,
 )
+from agora.providers.ollama_provider import OllamaProvider
 
 __all__ = [
     "AnthropicProvider",
     "LLMProvider",
+    "OllamaProvider",
     "ProviderConfig",
     "StreamEvent",
     "StreamEventType",
