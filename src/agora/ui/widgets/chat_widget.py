@@ -734,6 +734,9 @@ class ChatWidget(QWidget):
         logger.info("Creating runtime for %s (first message)", self._agent_id)
         self._runtime = await self._orchestrator.get_runtime(self._agent_id)
 
+        # Sync voice mode state to the runtime
+        self._runtime.voice_mode = self._tts_enabled
+
         # Wire up tool-call callback so we show tool activity inline
         self._runtime.on_tool_call = self._on_tool_call
 
@@ -975,6 +978,8 @@ class ChatWidget(QWidget):
     def _on_tts_toggled(self, checked: bool) -> None:
         """Toggle auto-TTS for agent responses."""
         self._tts_enabled = checked
+        if self._runtime:
+            self._runtime.voice_mode = checked
         self._tts_btn.setText("🔊 TTS" if checked else "🔇 TTS")
         if checked:
             self._tts_btn.setStyleSheet(
