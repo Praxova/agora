@@ -955,7 +955,14 @@ class ChatWidget(QWidget):
             # Auto-TTS: speak the response if enabled
             full_response = bubble.get_text()
             if self._tts_enabled and full_response:
-                asyncio.ensure_future(self._speak_response(full_response))
+                from agora.voice import parse_voice_summary
+                display_text, voice_text = parse_voice_summary(full_response)
+                # Update the bubble to show cleaned text (tags stripped)
+                if display_text != full_response:
+                    bubble.set_text(display_text)
+                # Speak the summary (or short response)
+                if voice_text:
+                    asyncio.ensure_future(self._speak_response(voice_text))
 
         except Exception as e:
             self._remove_thinking_indicator()

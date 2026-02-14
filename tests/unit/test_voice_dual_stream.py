@@ -8,6 +8,7 @@ import pytest
 
 from agora.core.models import AgentConfig
 from agora.core.runtime import VOICE_MODE_INSTRUCTIONS, AgentRuntime
+from agora.voice import SHORT_RESPONSE_THRESHOLD, parse_voice_summary
 
 
 # ---------------------------------------------------------------------------
@@ -150,3 +151,114 @@ class TestVoiceModePromptInjection:
         assert "voice_summary" in prompt
         assert "conversational" in prompt
         assert "60 words" in prompt
+
+
+# ---------------------------------------------------------------------------
+# Prompt 2: Response parser + TTS routing
+# ---------------------------------------------------------------------------
+
+
+class TestParseVoiceSummary:
+    """Test parse_voice_summary() extraction and routing logic."""
+
+    def test_parse_voice_summary_with_tag(self):
+        """Response with <voice_summary> tag returns stripped display and summary."""
+        text = (
+            "Here is a detailed deployment plan with rollback steps.\n\n"
+            "## Steps\n1. Build image\n2. Deploy to staging\n3. Run smoke tests\n\n"
+            "<voice_summary>\n"
+            "Here's the deployment plan. The key change is blue-green deployments.\n"
+            "</voice_summary>"
+        )
+        display, voice = parse_voice_summary(text)
+
+        assert "<voice_summary>" not in display
+        assert "</voice_summary>" not in display
+        assert "## Steps" in display
+        assert voice == "Here's the deployment plan. The key change is blue-green deployments."
+
+    def test_parse_voice_summary_no_tag_short(self):
+        """Short response (< 60 words) returns full text as both display and voice."""
+        text = "Yes, the deployment succeeded. All checks passed."
+        display, voice = parse_voice_summary(text)
+
+        assert display == text
+        assert voice == text
+
+    def test_parse_voice_summary_no_tag_long(self):
+        """Long response without tag returns full text as display, None as voice."""
+        # Generate a response well over 60 words
+        text = " ".join(["word"] * 100)
+        display, voice = parse_voice_summary(text)
+
+        assert display == text
+        assert voice is None
+
+    def test_parse_voice_summary_empty_tag(self):
+        """Empty <voice_summary></voice_summary> returns None voice text."""
+        text = "Some response.\n\n<voice_summary></voice_summary>"
+        display, voice = parse_voice_summary(text)
+
+        assert display == "Some response."
+        assert voice is None
+
+    def test_parse_voice_summary_whitespace(self):
+        """Tags with extra whitespace are handled correctly."""
+        text = (
+            "Response text.\n\n"
+            "<voice_summary>  \n"
+            "  Summary with whitespace.  \n"
+            "  </voice_summary>  "
+        )
+        display, voice = parse_voice_summary(text)
+
+        assert display == "Response text."
+        assert voice == "Summary with whitespace."
+
+    def test_parse_voice_summary_tag_in_middle(self):
+        """Tag not at end still works — parser finds it anywhere."""
+        text = (
+            "First part.\n\n"
+            "<voice_summary>Middle summary.</voice_summary>\n\n"
+            "More text after."
+        )
+        display, voice = parse_voice_summary(text)
+
+        assert voice == "Middle summary."
+        assert "First part." in display
+        assert "More text after." in display
+        assert "<voice_summary>" not in display
+
+    def test_parse_voice_summary_multiple_tags(self):
+        """Only first tag pair is used (regex is non-greedy)."""
+        text = (
+            "Response.\n\n"
+            "<voice_summary>First summary.</voice_summary>\n"
+            "<voice_summary>Second summary.</voice_summary>"
+        )
+        display, voice = parse_voice_summary(text)
+
+        assert voice == "First summary."
+        # Both tags should be stripped from display
+        assert "<voice_summary>" not in display
+
+    def test_parse_voice_summary_no_closing_tag(self):
+        """Malformed tag (no closing) is ignored — treated as no tag."""
+        text = "Response.\n\n<voice_summary>Unclosed summary"
+        display, voice = parse_voice_summary(text)
+
+        # No valid tag found, short text → speak full text
+        assert display == text
+        assert voice == text
+
+    def test_parse_voice_summary_threshold_boundary(self):
+        """Test exact boundary at SHORT_RESPONSE_THRESHOLD."""
+        # Exactly at threshold — should speak
+        at_threshold = " ".join(["word"] * SHORT_RESPONSE_THRESHOLD)
+        _, voice = parse_voice_summary(at_threshold)
+        assert voice == at_threshold
+
+        # One over threshold — should NOT speak
+        over_threshold = " ".join(["word"] * (SHORT_RESPONSE_THRESHOLD + 1))
+        _, voice = parse_voice_summary(over_threshold)
+        assert voice is None
