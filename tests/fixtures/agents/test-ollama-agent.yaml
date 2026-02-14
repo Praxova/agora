@@ -1,0 +1,11 @@
+agent_id: test-ollama
+name: Test Ollama Agent
+description: Test agent using local Ollama
+capabilities:
+  - testing
+system_prompt: "You are a test agent."
+provider:
+  type: ollama
+  model: llama3.1:8b
+  endpoint: http://localhost:11434
+  temperature: 0.2

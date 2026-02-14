@@ -15,6 +15,7 @@ from agora.providers.base import (
     ToolDefinition,
     ToolResult,
 )
+from agora.providers.factory import create_provider, register_provider
 from agora.providers.ollama_provider import OllamaProvider
 from agora.providers.openai_compatible import OpenAICompatibleProvider
 
@@ -29,4 +30,6 @@ __all__ = [
     "TokenUsage",
     "ToolDefinition",
     "ToolResult",
+    "create_provider",
+    "register_provider",
 ]
