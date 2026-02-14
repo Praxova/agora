@@ -1,0 +1,365 @@
+"""Tests for the Anthropic provider implementation."""
+
+from __future__ import annotations
+
+import os
+from unittest.mock import MagicMock, Mock, patch
+
+import pytest
+
+from agora.providers.anthropic_provider import AnthropicProvider
+from agora.providers.base import (
+    ProviderConfig,
+    StreamEvent,
+    StreamEventType,
+    ToolDefinition,
+    TokenUsage,
+)
+
+
+@pytest.fixture
+def provider_config():
+    """Create a test provider configuration."""
+    return ProviderConfig(
+        provider_type="anthropic",
+        model="claude-sonnet-4-5-20250929",
+        max_tokens=4096,
+        api_key_env="TEST_ANTHROPIC_KEY",
+    )
+
+
+@pytest.fixture
+def provider(provider_config):
+    """Create an Anthropic provider instance."""
+    return AnthropicProvider(provider_config)
+
+
+class TestAnthropicProviderInit:
+    """Test provider initialization and connection."""
+
+    def test_init(self, provider_config):
+        """Test provider initialization."""
+        provider = AnthropicProvider(provider_config)
+        assert provider.config == provider_config
+        assert provider.client is None
+        assert provider.provider_name == "anthropic"
+        assert provider.model_name == "claude-sonnet-4-5-20250929"
+
+    async def test_connect_with_api_key(self, provider):
+        """Test connecting with API key in environment."""
+        with patch.dict(os.environ, {"TEST_ANTHROPIC_KEY": "test-api-key"}):
+            with patch("anthropic.Anthropic") as mock_anthropic:
+                await provider.connect()
+                mock_anthropic.assert_called_once_with(api_key="test-api-key")
+                assert provider.client is not None
+
+    async def test_connect_without_api_key(self, provider):
+        """Test connecting without API key raises error."""
+        with patch.dict(os.environ, {}, clear=True):
+            with pytest.raises(ValueError, match="API key not found"):
+                await provider.connect()
+
+    async def test_connect_default_env_var(self):
+        """Test connect uses ANTHROPIC_API_KEY by default."""
+        config = ProviderConfig(provider_type="anthropic", model="test")
+        provider = AnthropicProvider(config)
+
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "default-key"}):
+            with patch("anthropic.Anthropic") as mock_anthropic:
+                await provider.connect()
+                mock_anthropic.assert_called_once_with(api_key="default-key")
+
+    async def test_disconnect(self, provider):
+        """Test disconnecting releases the client."""
+        provider.client = Mock()
+        await provider.disconnect()
+        assert provider.client is None
+
+
+class TestAnthropicProviderCapabilities:
+    """Test provider capability reporting."""
+
+    def test_supports_tools(self, provider):
+        """Test that Anthropic provider supports tools."""
+        assert provider.supports_tools() is True
+
+    def test_supports_streaming(self, provider):
+        """Test that Anthropic provider supports streaming."""
+        assert provider.supports_streaming() is True
+
+
+class TestAnthropicProviderHealthCheck:
+    """Test provider health checking."""
+
+    async def test_health_check_success(self, provider):
+        """Test health check with successful API call."""
+        mock_client = Mock()
+        mock_client.messages.create.return_value = Mock()
+        provider.client = mock_client
+
+        result = await provider.health_check()
+        assert result is True
+        mock_client.messages.create.assert_called_once()
+
+    async def test_health_check_failure(self, provider):
+        """Test health check with failed API call."""
+        mock_client = Mock()
+        mock_client.messages.create.side_effect = Exception("API Error")
+        provider.client = mock_client
+
+        result = await provider.health_check()
+        assert result is False
+
+    async def test_health_check_not_connected(self, provider):
+        """Test health check when not connected."""
+        provider.client = None
+        result = await provider.health_check()
+        assert result is False
+
+
+class TestTranslateMethods:
+    """Test message and tool translation methods."""
+
+    def test_translate_tools(self, provider):
+        """Test tool definition translation to Anthropic format."""
+        tools = [
+            ToolDefinition(
+                name="get_weather",
+                description="Get current weather",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "location": {"type": "string"},
+                        "units": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                    },
+                    "required": ["location"],
+                },
+            ),
+            ToolDefinition(
+                name="search",
+                description="Search the web",
+                parameters={
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"],
+                },
+            ),
+        ]
+
+        anthropic_tools = provider._translate_tools(tools)
+
+        assert len(anthropic_tools) == 2
+        assert anthropic_tools[0]["name"] == "get_weather"
+        assert anthropic_tools[0]["description"] == "Get current weather"
+        assert anthropic_tools[0]["input_schema"] == tools[0].parameters
+        assert anthropic_tools[1]["name"] == "search"
+
+    def test_translate_messages(self, provider):
+        """Test message translation (currently pass-through)."""
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi there"},
+            {"role": "user", "content": "How are you?"},
+        ]
+
+        result = provider._translate_messages(messages)
+        assert result == messages  # Currently 1:1
+
+
+class TestSendMessageBlocking:
+    """Test blocking message sending."""
+
+    async def test_send_message_blocking_text_only(self, provider):
+        """Test blocking send with text-only response."""
+        # Mock the Anthropic response
+        mock_response = Mock()
+        mock_response.content = [
+            Mock(type="text", text="Hello! How can I help you today?")
+        ]
+        mock_response.usage = Mock(
+            input_tokens=10, output_tokens=15, cache_read_input_tokens=0,
+            cache_creation_input_tokens=0
+        )
+
+        mock_client = Mock()
+        mock_client.messages.create.return_value = mock_response
+        provider.client = mock_client
+
+        messages = [{"role": "user", "content": "Hello"}]
+        text, tool_events, usage = await provider.send_message_blocking(
+            messages, "You are a helpful assistant"
+        )
+
+        assert text == "Hello! How can I help you today?"
+        assert tool_events == []
+        assert usage.input_tokens == 10
+        assert usage.output_tokens == 15
+
+    async def test_send_message_blocking_with_tool_calls(self, provider):
+        """Test blocking send with tool calls in response."""
+        # Mock response with text and tool call
+        mock_text_block = Mock()
+        mock_text_block.type = "text"
+        mock_text_block.text = "Let me check the weather for you."
+
+        mock_tool_block = Mock()
+        mock_tool_block.type = "tool_use"
+        mock_tool_block.name = "get_weather"
+        mock_tool_block.id = "call_123"
+        mock_tool_block.input = {"location": "San Francisco", "units": "celsius"}
+
+        mock_response = Mock()
+        mock_response.content = [mock_text_block, mock_tool_block]
+        mock_response.usage = Mock(
+            input_tokens=50, output_tokens=20,
+            cache_read_input_tokens=100, cache_creation_input_tokens=50
+        )
+
+        mock_client = Mock()
+        mock_client.messages.create.return_value = mock_response
+        provider.client = mock_client
+
+        tools = [
+            ToolDefinition(
+                name="get_weather",
+                description="Get weather",
+                parameters={"type": "object", "properties": {}},
+            )
+        ]
+
+        text, tool_events, usage = await provider.send_message_blocking(
+            [{"role": "user", "content": "What's the weather in SF?"}],
+            "You are a helpful assistant",
+            tools=tools,
+        )
+
+        assert text == "Let me check the weather for you."
+        assert len(tool_events) == 1
+        assert tool_events[0].event_type == StreamEventType.TOOL_CALL_END
+        assert tool_events[0].tool_name == "get_weather"
+        assert tool_events[0].tool_call_id == "call_123"
+        assert tool_events[0].tool_input == {
+            "location": "San Francisco",
+            "units": "celsius",
+        }
+        assert usage.cache_read_tokens == 100
+        assert usage.cache_creation_tokens == 50
+
+    async def test_send_message_blocking_not_connected(self, provider):
+        """Test that blocking send raises error when not connected."""
+        provider.client = None
+
+        with pytest.raises(RuntimeError, match="Provider not connected"):
+            await provider.send_message_blocking(
+                [{"role": "user", "content": "Hello"}], "System prompt"
+            )
+
+
+class TestSendMessageStreaming:
+    """Test streaming message sending."""
+
+    async def test_send_message_streaming_text_only(self, provider):
+        """Test streaming with text-only response."""
+        # Mock the streaming response
+        mock_stream = MagicMock()
+        mock_stream.__enter__.return_value = mock_stream
+        mock_stream.__exit__.return_value = None
+        mock_stream.text_stream = iter(["Hello", " ", "world", "!"])
+
+        mock_final = Mock()
+        mock_final.content = [Mock(type="text", text="Hello world!")]
+        mock_final.usage = Mock(
+            input_tokens=5, output_tokens=10,
+            cache_read_input_tokens=0, cache_creation_input_tokens=0
+        )
+        mock_stream.get_final_message.return_value = mock_final
+
+        mock_client = Mock()
+        mock_client.messages.stream.return_value = mock_stream
+        provider.client = mock_client
+
+        events = []
+        async for event in provider.send_message(
+            [{"role": "user", "content": "Hi"}], "System prompt"
+        ):
+            events.append(event)
+
+        # Should have 4 TEXT_DELTA events + 1 MESSAGE_DONE
+        assert len(events) == 5
+        assert events[0].event_type == StreamEventType.TEXT_DELTA
+        assert events[0].text == "Hello"
+        assert events[1].text == " "
+        assert events[2].text == "world"
+        assert events[3].text == "!"
+        assert events[4].event_type == StreamEventType.MESSAGE_DONE
+        assert events[4].usage.input_tokens == 5
+        assert events[4].usage.output_tokens == 10
+
+    async def test_send_message_streaming_with_tool_calls(self, provider):
+        """Test streaming with tool calls in response."""
+        mock_stream = MagicMock()
+        mock_stream.__enter__.return_value = mock_stream
+        mock_stream.__exit__.return_value = None
+        mock_stream.text_stream = iter(["Let me", " check", " that."])
+
+        mock_text_block = Mock()
+        mock_text_block.type = "text"
+        mock_text_block.text = "Let me check that."
+
+        mock_tool_block = Mock()
+        mock_tool_block.type = "tool_use"
+        mock_tool_block.name = "search"
+        mock_tool_block.id = "call_456"
+        mock_tool_block.input = {"query": "test query"}
+
+        mock_final = Mock()
+        mock_final.content = [mock_text_block, mock_tool_block]
+        mock_final.usage = Mock(
+            input_tokens=20, output_tokens=15,
+            cache_read_input_tokens=0, cache_creation_input_tokens=0
+        )
+        mock_stream.get_final_message.return_value = mock_final
+
+        mock_client = Mock()
+        mock_client.messages.stream.return_value = mock_stream
+        provider.client = mock_client
+
+        events = []
+        async for event in provider.send_message(
+            [{"role": "user", "content": "Search for something"}],
+            "System prompt",
+            tools=[
+                ToolDefinition(
+                    name="search", description="Search", parameters={}
+                )
+            ],
+        ):
+            events.append(event)
+
+        # Should have: 3 TEXT_DELTA + 1 TOOL_CALL_END + 1 MESSAGE_DONE
+        assert len(events) == 5
+        text_deltas = [e for e in events if e.event_type == StreamEventType.TEXT_DELTA]
+        tool_calls = [
+            e for e in events if e.event_type == StreamEventType.TOOL_CALL_END
+        ]
+        done_events = [
+            e for e in events if e.event_type == StreamEventType.MESSAGE_DONE
+        ]
+
+        assert len(text_deltas) == 3
+        assert len(tool_calls) == 1
+        assert len(done_events) == 1
+
+        assert tool_calls[0].tool_name == "search"
+        assert tool_calls[0].tool_call_id == "call_456"
+        assert tool_calls[0].tool_input == {"query": "test query"}
+
+    async def test_send_message_streaming_not_connected(self, provider):
+        """Test that streaming raises error when not connected."""
+        provider.client = None
+
+        with pytest.raises(RuntimeError, match="Provider not connected"):
+            async for _ in provider.send_message(
+                [{"role": "user", "content": "Hello"}], "System prompt"
+            ):
+                pass

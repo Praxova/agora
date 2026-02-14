@@ -5,6 +5,7 @@ Agents can be backed by Anthropic Claude, local Ollama models, or any
 OpenAI-compatible API (Gemini, Groq, Together, vLLM, LM Studio, etc.).
 """
 
+from agora.providers.anthropic_provider import AnthropicProvider
 from agora.providers.base import (
     LLMProvider,
     ProviderConfig,
@@ -14,13 +15,21 @@ from agora.providers.base import (
     ToolDefinition,
     ToolResult,
 )
+from agora.providers.factory import create_provider, register_provider
+from agora.providers.ollama_provider import OllamaProvider
+from agora.providers.openai_compatible import OpenAICompatibleProvider
 
 __all__ = [
+    "AnthropicProvider",
     "LLMProvider",
+    "OllamaProvider",
+    "OpenAICompatibleProvider",
     "ProviderConfig",
     "StreamEvent",
     "StreamEventType",
     "TokenUsage",
     "ToolDefinition",
     "ToolResult",
+    "create_provider",
+    "register_provider",
 ]

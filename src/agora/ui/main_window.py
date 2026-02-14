@@ -1,0 +1,1402 @@
+"""Agora Main Window — primary application window.
+
+Contains the agent sidebar, chat content area with streaming,
+and status bar.  Loads agents asynchronously on startup via the
+Orchestrator/Registry backend.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import logging
+
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QFont, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QComboBox,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QStackedWidget,
+    QStatusBar,
+    QToolBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from agora.core.bus import MessageBus
+from agora.core.config import paths
+from agora.core.config_manager import ConfigManager
+from agora.core.database import Database
+from agora.core.mcp_registry import MCPRegistry
+from agora.core.models import AgentConfig, BusMessage
+from agora.core.orchestrator import Orchestrator
+from agora.core.project_manager import ProjectManager
+from agora.core.registry import AgentRegistry
+from agora.core.workspace import WorkspaceManager
+from agora.ui.widgets.agent_directory import AgentDirectoryDialog, ProjectDialog
+from agora.ui.widgets.approval_panel import ApprovalPanel
+from agora.ui.widgets.broadcast_composer import BroadcastComposer
+from agora.ui.widgets.bus_viewer import BusViewer
+from agora.ui.widgets.chat_widget import ChatWidget
+from agora.ui.widgets.mcp_dashboard import MCPDashboard
+from agora.ui.widgets.mcp_registry_panel import MCPRegistryPanel
+from agora.ui.widgets.agent_wizard import AddAgentWizard, DeleteAgentDialog
+from agora.ui.widgets.usage_panel import UsagePanel, UsageStatusWidget
+from agora.ui.widgets.workspace_panel import WorkspacePanel
+
+logger = logging.getLogger(__name__)
+
+
+class MainWindow(QMainWindow):
+    """Primary Agora application window."""
+
+    def __init__(
+        self,
+        orchestrator: Orchestrator,
+        registry: AgentRegistry,
+        bus: MessageBus,
+        db: Database,
+        workspace: WorkspaceManager | None = None,
+        project_manager: ProjectManager | None = None,
+    ) -> None:
+        super().__init__()
+
+        # -- Backend references -------------------------------------------
+        self._orchestrator = orchestrator
+        self._registry = registry
+        self._bus = bus
+        self._db = db
+        self._workspace = workspace
+        self._project_manager = project_manager
+        self._agents: dict[str, AgentConfig] = {}
+        self._active_agent_id: str | None = None
+        self._chat_widgets: dict[str, ChatWidget] = {}
+        self._workspace_panels: dict[str, WorkspacePanel] = {}
+        self._agent_splitters: dict[str, QSplitter] = {}
+        self._workspace_visible: dict[str, bool] = {}  # per-agent visibility
+        self._bus_viewer: BusViewer | None = None
+        self._mcp_dashboard: MCPDashboard | None = None
+        self._mcp_registry = MCPRegistry(db)
+        self._mcp_registry_panel: MCPRegistryPanel | None = None
+        self._approval_panel: ApprovalPanel | None = None
+        self._usage_panel: UsagePanel | None = None
+        self._usage_status: UsageStatusWidget | None = None
+        self._config_manager: ConfigManager | None = None
+
+        # Provider health state (V2)
+        self._provider_health: dict[str, bool | None] = {}  # agent_id → healthy?
+
+        # Wire the orchestrator callback for approval notifications
+        self._orchestrator.on_approval_needed = self._on_approval_needed
+
+        # -- Window setup -------------------------------------------------
+        self.setWindowTitle("Agora")
+        self.setMinimumSize(900, 600)
+        self.resize(1200, 800)
+
+        # -- Build UI -----------------------------------------------------
+        self._build_toolbar()
+        self._build_central_widget()
+        self._build_status_bar()
+        self._build_shortcuts()
+        self._build_unread_timer()
+
+        # Unread message counts per agent
+        self._unread_counts: dict[str, int] = {}
+
+        # -- Async initialization -----------------------------------------
+        # Schedule after the event loop starts (ensure_future needs a
+        # running loop, which QtAsyncio.run() provides *after* __init__).
+        QTimer.singleShot(0, lambda: asyncio.ensure_future(self._initialize()))
+
+    # -----------------------------------------------------------------
+    # UI construction
+    # -----------------------------------------------------------------
+
+    def _build_toolbar(self) -> None:
+        """Build the top toolbar with actions."""
+        toolbar = QToolBar("Main")
+        toolbar.setMovable(False)
+        toolbar.setIconSize(QSize(20, 20))
+        self.addToolBar(toolbar)
+
+        # Sync/async toggle
+        self._sync_action = QAction("⚡ Sync", self)
+        self._sync_action.setCheckable(True)
+        self._sync_action.setChecked(self._orchestrator.sync_mode)
+        self._sync_action.setToolTip(
+            "Toggle synchronous delivery (agents respond to each other in real-time)"
+        )
+        self._sync_action.toggled.connect(self._on_sync_toggled)
+        toolbar.addAction(self._sync_action)
+
+        toolbar.addSeparator()
+
+        # Broadcast
+        broadcast_action = QAction("📢 Broadcast", self)
+        broadcast_action.setToolTip("Send a directive to all agents (Ctrl+Shift+B)")
+        broadcast_action.triggered.connect(self._open_broadcast_composer)
+        toolbar.addAction(broadcast_action)
+
+        toolbar.addSeparator()
+
+        # Bus Viewer
+        bus_action = QAction("📨 Bus", self)
+        bus_action.setToolTip("View inter-agent message bus (Ctrl+B)")
+        bus_action.triggered.connect(self._toggle_bus_viewer)
+        toolbar.addAction(bus_action)
+
+        # MCP Dashboard
+        mcp_action = QAction("🔌 MCP", self)
+        mcp_action.setToolTip("MCP server status dashboard (Ctrl+M)")
+        mcp_action.triggered.connect(self._toggle_mcp_dashboard)
+        toolbar.addAction(mcp_action)
+
+        # MCP Registry
+        mcp_reg_action = QAction("🗄️ Registry", self)
+        mcp_reg_action.setToolTip("Central MCP server registry (Ctrl+R)")
+        mcp_reg_action.triggered.connect(self._toggle_mcp_registry)
+        toolbar.addAction(mcp_reg_action)
+
+        # Usage Dashboard
+        usage_action = QAction("💰 Usage", self)
+        usage_action.setToolTip("API usage and cost dashboard (Ctrl+U)")
+        usage_action.triggered.connect(self._toggle_usage_panel)
+        toolbar.addAction(usage_action)
+
+        toolbar.addSeparator()
+
+        # Agent Directory
+        directory_action = QAction("📋 Directory", self)
+        directory_action.setToolTip("Browse full agent catalog (Ctrl+D)")
+        directory_action.triggered.connect(self._open_agent_directory)
+        toolbar.addAction(directory_action)
+
+        # Projects
+        projects_action = QAction("📁 Projects", self)
+        projects_action.setToolTip("Create a new project team (Ctrl+P)")
+        projects_action.triggered.connect(self._open_create_project)
+        toolbar.addAction(projects_action)
+
+        toolbar.addSeparator()
+
+        # Approval Panel (3.4)
+        self._approval_action = QAction("🛡️ Approval", self)
+        self._approval_action.setToolTip(
+            "Review pending inter-agent messages (Ctrl+H)"
+        )
+        self._approval_action.triggered.connect(self._toggle_approval_panel)
+        toolbar.addAction(self._approval_action)
+
+        # Supervision toggle (3.4)
+        self._supervision_action = QAction("🔓 Unsupervised", self)
+        self._supervision_action.setCheckable(True)
+        self._supervision_action.setChecked(False)
+        self._supervision_action.setToolTip(
+            "Toggle supervision for selected agent (hold Shift for all agents)"
+        )
+        self._supervision_action.toggled.connect(self._on_supervision_toggled)
+        toolbar.addAction(self._supervision_action)
+
+        toolbar.addSeparator()
+
+        # Spacer to push status to the right
+        spacer = QWidget()
+        spacer.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
+        )
+        toolbar.addWidget(spacer)
+
+    def _build_central_widget(self) -> None:
+        """Build the sidebar + content area layout."""
+        _btn_style = (
+            "QPushButton { font-size: 16px; font-weight: bold; "
+            "border: 1px solid palette(mid); border-radius: 4px; } "
+            "QPushButton:hover { background-color: palette(mid); }"
+        )
+        _btn_del_style = (
+            "QPushButton { font-size: 16px; font-weight: bold; "
+            "border: 1px solid palette(mid); border-radius: 4px; } "
+            "QPushButton:hover { background-color: #ef4444; color: white; }"
+        )
+
+        # -- Sidebar: agent list ------------------------------------------
+        self._agent_list = QListWidget()
+        self._agent_list.setFixedWidth(220)
+        self._agent_list.setFont(QFont("Sans", 11))
+        self._agent_list.currentItemChanged.connect(self._on_agent_selected)
+
+        sidebar = QWidget()
+        sidebar_layout = QVBoxLayout(sidebar)
+        sidebar_layout.setContentsMargins(0, 0, 0, 0)
+
+        # ── TOP: Project header with +/− ────────────────────────────
+        proj_header = QWidget()
+        proj_header.setFixedHeight(36)
+        proj_header.setStyleSheet(
+            "background-color: palette(dark); color: palette(bright-text);"
+        )
+        proj_header_layout = QHBoxLayout(proj_header)
+        proj_header_layout.setContentsMargins(8, 0, 4, 0)
+
+        proj_label = QLabel("Projects")
+        proj_label.setFont(QFont("Sans", 12, QFont.Weight.Bold))
+        proj_header_layout.addWidget(proj_label)
+        proj_header_layout.addStretch()
+
+        proj_add_btn = QPushButton("+")
+        proj_add_btn.setFixedSize(28, 28)
+        proj_add_btn.setToolTip("Create new project (Ctrl+P)")
+        proj_add_btn.setStyleSheet(_btn_style)
+        proj_add_btn.clicked.connect(self._open_create_project)
+        proj_header_layout.addWidget(proj_add_btn)
+
+        proj_del_btn = QPushButton("−")
+        proj_del_btn.setFixedSize(28, 28)
+        proj_del_btn.setToolTip("Delete current project (agents are kept)")
+        proj_del_btn.setStyleSheet(_btn_del_style)
+        proj_del_btn.clicked.connect(self._delete_current_project)
+        proj_header_layout.addWidget(proj_del_btn)
+
+        sidebar_layout.addWidget(proj_header)
+
+        # Project switcher combo
+        self._project_combo = QComboBox()
+        self._project_combo.setToolTip("Switch project team filter")
+        self._project_combo.addItem("All Agents", "_all")
+        self._project_combo.currentIndexChanged.connect(self._on_project_switched)
+        sidebar_layout.addWidget(self._project_combo)
+
+        # ── MIDDLE: Agent list ──────────────────────────────────────
+        sidebar_layout.addWidget(self._agent_list, 1)  # stretch
+
+        # ── BOTTOM: Agent +/− buttons ───────────────────────────────
+        agent_btn_bar = QWidget()
+        agent_btn_bar.setFixedHeight(32)
+        agent_btn_layout = QHBoxLayout(agent_btn_bar)
+        agent_btn_layout.setContentsMargins(4, 2, 4, 2)
+
+        agent_add_btn = QPushButton("+ Agent")
+        agent_add_btn.setToolTip("Add new agent (Ctrl+N)")
+        agent_add_btn.setStyleSheet(_btn_style)
+        agent_add_btn.clicked.connect(self._add_agent)
+        agent_btn_layout.addWidget(agent_add_btn)
+
+        agent_del_btn = QPushButton("− Agent")
+        agent_del_btn.setToolTip("Remove selected agent (Ctrl+Delete)")
+        agent_del_btn.setStyleSheet(_btn_del_style)
+        agent_del_btn.clicked.connect(self._remove_agent)
+        agent_btn_layout.addWidget(agent_del_btn)
+
+        sidebar_layout.addWidget(agent_btn_bar)
+
+        # -- Content area: stacked widget (one page per agent) ------------
+        self._content_stack = QStackedWidget()
+
+        # Default placeholder when no agent is selected
+        placeholder = QLabel("Select an agent to begin")
+        placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        placeholder.setFont(QFont("Sans", 14))
+        placeholder.setStyleSheet("color: gray;")
+        self._content_stack.addWidget(placeholder)
+
+        # -- Splitter: sidebar | content -----------------------------------
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(sidebar)
+        splitter.addWidget(self._content_stack)
+        splitter.setStretchFactor(0, 0)  # sidebar: fixed
+        splitter.setStretchFactor(1, 1)  # content: stretches
+
+        self.setCentralWidget(splitter)
+
+    def _build_status_bar(self) -> None:
+        """Build the status bar at the bottom."""
+        self._status_bar = QStatusBar()
+        self.setStatusBar(self._status_bar)
+
+        # Persistent widgets on the status bar
+        self._status_agent = QLabel("No agent selected")
+        self._status_delivery = QLabel("sync" if self._orchestrator.sync_mode else "async")
+        self._status_mcp = QLabel("")
+
+        self._status_bar.addWidget(self._status_agent, 1)
+        self._status_bar.addPermanentWidget(self._status_delivery)
+        self._status_bar.addPermanentWidget(self._status_mcp)
+
+        # Supervision & approval indicators (3.4)
+        self._status_supervision = QLabel("")
+        self._status_approval = QLabel("")
+        self._status_approval.setStyleSheet("color: #f59e0b; font-weight: bold;")
+        self._status_bar.addPermanentWidget(self._status_supervision)
+        self._status_bar.addPermanentWidget(self._status_approval)
+
+        # Provider health summary (V2)
+        self._status_providers = QLabel("")
+        self._status_providers.setStyleSheet("color: #9ca3af;")
+        self._status_bar.addPermanentWidget(self._status_providers)
+
+        # Usage cost indicator (added after init when tracker is available)
+        # Placeholder — the real widget is created in _initialize()
+
+        self._status_bar.showMessage("Starting up…", 3000)
+
+    # -----------------------------------------------------------------
+    # Async backend initialization
+    # -----------------------------------------------------------------
+
+    async def _initialize(self) -> None:
+        """Load backend data asynchronously after the event loop starts."""
+        try:
+            await self._db.connect()
+            await self._registry.load_from_directory(paths.agents_config_dir)
+
+            self._agents = dict(self._registry._agents)
+            logger.info("Loaded %d agents from registry", len(self._agents))
+
+            # Create config manager
+            self._config_manager = ConfigManager(
+                registry=self._registry,
+                orchestrator=self._orchestrator,
+                config_dir=paths.agents_config_dir,
+            )
+
+            # Ensure workspace directories exist for all agents
+            if self._workspace:
+                self._workspace.ensure_workspace_dirs(list(self._agents.keys()))
+
+            # Load project teams
+            if self._project_manager:
+                self._project_manager.load_projects()
+                self._populate_project_combo()
+
+            # Initialize usage tracking status bar widget
+            if self._orchestrator.usage_tracker:
+                await self._orchestrator.usage_tracker.ensure_table()
+                self._usage_status = UsageStatusWidget(
+                    self._orchestrator.usage_tracker
+                )
+                self._status_bar.addPermanentWidget(self._usage_status)
+
+            self._populate_agent_list()
+            self._status_bar.showMessage(
+                f"Ready — {len(self._agents)} agent(s) loaded", 5000
+            )
+
+            # Start periodic provider health checks (V2)
+            self._health_timer = QTimer()
+            self._health_timer.timeout.connect(self._run_provider_health_checks)
+            self._health_timer.start(60_000)  # Every 60 seconds
+            # Initial check after a short delay
+            QTimer.singleShot(3000, self._run_provider_health_checks)
+        except Exception:
+            logger.exception("Failed to initialize backend")
+            self._status_bar.showMessage("⚠ Backend initialization failed", 0)
+
+    def _populate_agent_list(self) -> None:
+        """Fill the sidebar with loaded agents (filtered by active project)."""
+        self._agent_list.clear()
+
+        if self._project_manager:
+            visible_agents = self._project_manager.get_active_agents()
+        else:
+            visible_agents = self._agents
+
+        for agent_id, config in visible_agents.items():
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, agent_id)
+
+            # Display: agent name + provider badge
+            display_name = config.name or agent_id
+            badge = self._provider_badge(config)
+            item.setText(f"{display_name}  {badge}")
+
+            # Tooltip with provider info
+            provider_cfg = config.get_provider_config()
+            item.setToolTip(
+                f"{config.description}\n\n"
+                f"Provider: {provider_cfg.provider_type}\n"
+                f"Model: {provider_cfg.model}\n"
+                f"Capabilities: {', '.join(config.capabilities)}\n"
+                f"MCP servers: {len(config.mcp_servers)}"
+            )
+            self._agent_list.addItem(item)
+
+    # -----------------------------------------------------------------
+    # Provider health & badges (V2)
+    # -----------------------------------------------------------------
+
+    @staticmethod
+    def _provider_badge(config: AgentConfig) -> str:
+        """Return a short badge label for the agent's provider type."""
+        pcfg = config.get_provider_config()
+        ptype = pcfg.provider_type
+
+        if ptype == "anthropic":
+            return "[Claude]"
+        elif ptype == "ollama":
+            return "[Local]"
+        elif ptype == "openai_compatible":
+            ep = (pcfg.endpoint or "").lower()
+            model = (pcfg.model or "").lower()
+            if "gemini" in ep or "gemini" in model:
+                return "[Gemini]"
+            if "groq" in ep:
+                return "[Groq]"
+            if "openai" in ep or model.startswith("gpt"):
+                return "[OAI]"
+            return "[API]"
+        return f"[{ptype}]"
+
+    def _run_provider_health_checks(self) -> None:
+        """Kick off provider health checks in a background thread.
+
+        CRITICAL: PySide6 installs a custom asyncio event-loop policy that
+        breaks subprocess creation.  We therefore run each health-check in
+        a background thread with its own ``SelectorEventLoop``, keeping the
+        main Qt event loop completely out of the picture.
+        """
+
+        agents_snapshot = dict(self._agents)  # safe copy for the thread
+        if not agents_snapshot:
+            return
+
+        def _check_all() -> dict[str, bool]:
+            """Run inside a background thread — never touches Qt."""
+            results: dict[str, bool] = {}
+
+            def _check_one(agent_id: str, cfg: AgentConfig) -> tuple[str, bool]:
+                loop = asyncio.new_event_loop()
+                try:
+                    from agora.providers.factory import create_provider
+                    pcfg = cfg.get_provider_config()
+                    provider = create_provider(pcfg)
+                    loop.run_until_complete(provider.connect())
+                    ok = loop.run_until_complete(provider.health_check())
+                    loop.run_until_complete(provider.disconnect())
+                    return agent_id, ok
+                except Exception as exc:
+                    logger.debug("Health-check %s failed: %s", agent_id, exc)
+                    return agent_id, False
+                finally:
+                    loop.close()
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                futures = {
+                    pool.submit(_check_one, aid, cfg): aid
+                    for aid, cfg in agents_snapshot.items()
+                }
+                for fut in concurrent.futures.as_completed(futures, timeout=30):
+                    try:
+                        aid, ok = fut.result()
+                        results[aid] = ok
+                    except Exception:
+                        results[futures[fut]] = False
+
+            return results
+
+        def _on_done(fut: concurrent.futures.Future) -> None:
+            """Callback — runs on the background thread, so we use
+            QTimer.singleShot(0, ...) to bounce the UI update onto the
+            main thread safely.
+            """
+            try:
+                result = fut.result()
+                self._provider_health.update(result)
+                QTimer.singleShot(0, self._update_provider_status_bar)
+            except Exception:
+                logger.debug("Provider health-check round failed", exc_info=True)
+
+        # Fire-and-forget on a single background thread
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = pool.submit(_check_all)
+        future.add_done_callback(_on_done)
+        # The pool is intentionally not joined — it will GC after the future completes.
+
+    def _update_provider_status_bar(self) -> None:
+        """Update the provider health summary in the status bar (main thread)."""
+        if not self._provider_health:
+            return
+
+        online = sum(1 for h in self._provider_health.values() if h)
+        total = len(self._provider_health)
+        offline = total - online
+
+        if offline == 0:
+            self._status_providers.setText(f"  {online} provider(s) online")
+            self._status_providers.setStyleSheet("color: #10b981;")
+        else:
+            self._status_providers.setText(
+                f"  {online} online · {offline} unreachable"
+            )
+            self._status_providers.setStyleSheet("color: #f59e0b;")
+
+        logger.info("Provider health: %d/%d online", online, total)
+
+    # -----------------------------------------------------------------
+    # Event handlers
+    # -----------------------------------------------------------------
+
+    def _on_agent_selected(
+        self, current: QListWidgetItem | None, previous: QListWidgetItem | None
+    ) -> None:
+        """Handle agent selection in the sidebar."""
+        if current is None:
+            return
+
+        agent_id = current.data(Qt.ItemDataRole.UserRole)
+        config = self._agents.get(agent_id)
+        if config is None:
+            return
+
+        self._active_agent_id = agent_id
+        logger.info("Selected agent: %s", agent_id)
+
+        # Update status bar with provider info
+        pcfg = config.get_provider_config()
+        self._status_agent.setText(
+            f"  {config.name}  ({pcfg.model} via {pcfg.provider_type})"
+        )
+        mcp_count = len(config.mcp_servers)
+        if mcp_count:
+            names = ", ".join(s.name for s in config.mcp_servers)
+            self._status_mcp.setText(f"MCP: {names}")
+        else:
+            self._status_mcp.setText("")
+
+        # Show or create the agent's content panel
+        self._show_agent_panel(agent_id)
+
+        # Update supervision toggle to reflect this agent's state (3.4)
+        self._update_supervision_display()
+
+        # Process any pending bus messages for this agent (B9b fix)
+        # Skip code agents — they don't process bus messages via the orchestrator
+        if config.runtime_type != "code":
+            asyncio.ensure_future(self._process_pending_for_agent(agent_id))
+
+    async def _process_pending_for_agent(self, agent_id: str) -> None:
+        """Process pending bus messages when an agent is selected.
+
+        This enables async delivery — messages queued while the agent
+        was inactive get delivered when the user opens their chat.
+        """
+        try:
+            pending = await self._bus.get_pending(agent_id)
+            if not pending:
+                return
+
+            count = len(pending)
+            self._status_bar.showMessage(
+                f"Processing {count} pending message(s) for {agent_id}…", 3000
+            )
+            logger.info(
+                "Processing %d pending bus message(s) for %s",
+                count, agent_id,
+            )
+
+            results = await self._orchestrator.process_pending(agent_id)
+
+            if results:
+                self._status_bar.showMessage(
+                    f"Delivered {len(results)} message(s) to {agent_id}", 5000
+                )
+                # Refresh unread counts
+                await self._check_unread_messages()
+
+                # If the chat widget exists, inject the responses into the
+                # visible conversation so the user can see what happened
+                if agent_id in self._chat_widgets:
+                    chat = self._chat_widgets[agent_id]
+                    for result in results:
+                        # Add a system-style message showing what was delivered
+                        notification = (
+                            f"📨 **Bus message processed:** {result['subject']}\n\n"
+                            f"{result['response'][:500]}"
+                        )
+                        chat.append_system_message(notification)
+
+        except Exception:
+            logger.exception("Failed to process pending messages for %s", agent_id)
+
+    def _show_agent_panel(self, agent_id: str) -> None:
+        """Switch the content area to the selected agent's chat panel.
+
+        Creates a ChatWidget (and optional WorkspacePanel) on first visit.
+        Uses a horizontal splitter per agent: chat | workspace.
+        """
+        # Check if we already have a splitter for this agent
+        if agent_id in self._agent_splitters:
+            self._content_stack.setCurrentWidget(self._agent_splitters[agent_id])
+            # Sync workspace visibility for this agent
+            visible = self._workspace_visible.get(agent_id, False)
+            if agent_id in self._workspace_panels:
+                self._workspace_panels[agent_id].setVisible(visible)
+            if agent_id in self._chat_widgets:
+                self._chat_widgets[agent_id].set_workspace_checked(visible)
+            return
+
+        # Create a new splitter container for this agent
+        config = self._agents[agent_id]
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        # Chat widget (always present)
+        chat = ChatWidget(
+            agent_id=agent_id,
+            config=config,
+            orchestrator=self._orchestrator,
+        )
+        chat.workspace_toggled.connect(
+            lambda checked, aid=agent_id: self._on_workspace_toggled(aid, checked)
+        )
+        self._chat_widgets[agent_id] = chat
+        splitter.addWidget(chat)
+
+        # Workspace panel (created now but hidden until toggled)
+        if self._workspace and self._config_manager:
+            wp = WorkspacePanel(
+                agent_id=agent_id,
+                config=config,
+                workspace=self._workspace,
+                config_manager=self._config_manager,
+                project_manager=self._project_manager,
+                mcp_registry=self._mcp_registry,
+            )
+            wp.config_changed.connect(self._on_config_changed)
+            wp.team_changed.connect(self._populate_agent_list)
+            wp.setVisible(False)  # Hidden until toggled per-agent
+            self._workspace_panels[agent_id] = wp
+            splitter.addWidget(wp)
+            splitter.setStretchFactor(0, 2)  # chat gets 2/3
+            splitter.setStretchFactor(1, 1)  # workspace gets 1/3
+
+        self._agent_splitters[agent_id] = splitter
+        self._content_stack.addWidget(splitter)
+        self._content_stack.setCurrentWidget(splitter)
+
+        # Load conversation history (async, after widget is visible)
+        asyncio.ensure_future(chat.load_history())
+
+    def _on_sync_toggled(self, checked: bool) -> None:
+        """Handle sync/async delivery toggle."""
+        self._orchestrator.set_sync_mode(checked)
+        mode = "sync" if checked else "async"
+        self._sync_action.setText(f"⚡ {'Sync' if checked else 'Async'}")
+        self._status_delivery.setText(mode)
+        self._status_bar.showMessage(f"Delivery mode: {mode}", 3000)
+        logger.info("Delivery mode set to %s", mode)
+
+    # -----------------------------------------------------------------
+    # Keyboard shortcuts (3.3.5)
+    # -----------------------------------------------------------------
+
+    def _build_shortcuts(self) -> None:
+        """Register all keyboard shortcuts."""
+        # Ctrl+1..9 — switch agents
+        for i in range(1, 10):
+            shortcut = QShortcut(QKeySequence(f"Ctrl+{i}"), self)
+            shortcut.activated.connect(lambda idx=i - 1: self._switch_to_agent(idx))
+
+        # Ctrl+B — toggle bus viewer
+        QShortcut(QKeySequence("Ctrl+B"), self).activated.connect(
+            self._toggle_bus_viewer
+        )
+
+        # Ctrl+Shift+B — broadcast composer
+        QShortcut(QKeySequence("Ctrl+Shift+B"), self).activated.connect(
+            self._open_broadcast_composer
+        )
+
+        # Ctrl+M — toggle MCP dashboard
+        QShortcut(QKeySequence("Ctrl+M"), self).activated.connect(
+            self._toggle_mcp_dashboard
+        )
+
+        # Ctrl+R — toggle MCP registry
+        QShortcut(QKeySequence("Ctrl+R"), self).activated.connect(
+            self._toggle_mcp_registry
+        )
+
+        # Ctrl+U — toggle usage dashboard
+        QShortcut(QKeySequence("Ctrl+U"), self).activated.connect(
+            self._toggle_usage_panel
+        )
+
+        # Ctrl+W — toggle workspace panel
+        QShortcut(QKeySequence("Ctrl+W"), self).activated.connect(
+            self._toggle_workspace_panel
+        )
+
+        # Ctrl+L — clear active chat history
+        QShortcut(QKeySequence("Ctrl+L"), self).activated.connect(
+            self._clear_active_chat
+        )
+
+        # Ctrl+H — toggle approval panel (3.4)
+        QShortcut(QKeySequence("Ctrl+H"), self).activated.connect(
+            self._toggle_approval_panel
+        )
+
+        # Ctrl+N — add new agent
+        QShortcut(QKeySequence("Ctrl+N"), self).activated.connect(
+            self._add_agent
+        )
+
+        # Ctrl+D — open Agent Directory
+        QShortcut(QKeySequence("Ctrl+D"), self).activated.connect(
+            self._open_agent_directory
+        )
+
+        # Ctrl+P — create new project
+        QShortcut(QKeySequence("Ctrl+P"), self).activated.connect(
+            self._open_create_project
+        )
+
+        # Ctrl+Delete — remove selected agent
+        QShortcut(QKeySequence("Ctrl+Delete"), self).activated.connect(
+            self._remove_agent
+        )
+
+        # Escape — return focus to chat input
+        QShortcut(QKeySequence("Escape"), self).activated.connect(
+            self._return_to_chat
+        )
+
+    def _switch_to_agent(self, index: int) -> None:
+        """Switch to agent by sidebar index (0-based)."""
+        if index < self._agent_list.count():
+            self._agent_list.setCurrentRow(index)
+
+    # -----------------------------------------------------------------
+    # Panel toggles (3.3.1, 3.3.2, 3.3.3)
+    # -----------------------------------------------------------------
+
+    def _return_to_active_agent(self) -> None:
+        """Switch the content stack back to the active agent's splitter."""
+        if self._active_agent_id and self._active_agent_id in self._agent_splitters:
+            self._content_stack.setCurrentWidget(
+                self._agent_splitters[self._active_agent_id]
+            )
+        else:
+            self._content_stack.setCurrentIndex(0)  # placeholder
+
+    def _toggle_bus_viewer(self) -> None:
+        """Show or hide the message bus viewer panel."""
+        if self._bus_viewer is not None:
+            # If bus viewer is currently shown, switch back to agent
+            if self._content_stack.currentWidget() == self._bus_viewer:
+                self._return_to_active_agent()
+                return
+
+        # Create on first use
+        if self._bus_viewer is None:
+            self._bus_viewer = BusViewer(
+                bus=self._bus,
+                registry=self._registry,
+            )
+            self._content_stack.addWidget(self._bus_viewer)
+
+        self._content_stack.setCurrentWidget(self._bus_viewer)
+        self._status_bar.showMessage("Message Bus Viewer", 3000)
+
+    def _toggle_mcp_dashboard(self) -> None:
+        """Show or hide the MCP status dashboard."""
+        if self._mcp_dashboard is not None:
+            if self._content_stack.currentWidget() == self._mcp_dashboard:
+                self._return_to_active_agent()
+                return
+
+        if self._mcp_dashboard is None:
+            self._mcp_dashboard = MCPDashboard(
+                orchestrator=self._orchestrator,
+                registry=self._registry,
+            )
+            self._content_stack.addWidget(self._mcp_dashboard)
+
+        self._content_stack.setCurrentWidget(self._mcp_dashboard)
+        self._status_bar.showMessage("MCP Status Dashboard", 3000)
+
+    def _toggle_mcp_registry(self) -> None:
+        """Show or hide the MCP server registry panel."""
+        if self._mcp_registry_panel is not None:
+            if self._content_stack.currentWidget() == self._mcp_registry_panel:
+                self._return_to_active_agent()
+                return
+
+        if self._mcp_registry_panel is None:
+            self._mcp_registry_panel = MCPRegistryPanel(
+                mcp_registry=self._mcp_registry,
+                get_agent_list=self._get_agent_name_list,
+            )
+            self._mcp_registry_panel.assign_requested.connect(
+                self._on_registry_assign
+            )
+            self._content_stack.addWidget(self._mcp_registry_panel)
+
+        asyncio.ensure_future(self._mcp_registry_panel.refresh())
+        self._content_stack.setCurrentWidget(self._mcp_registry_panel)
+        self._status_bar.showMessage("MCP Server Registry", 3000)
+
+    def _get_agent_name_list(self) -> list[tuple[str, str]]:
+        """Return [(agent_id, display_name)] for all registered agents."""
+        return [
+            (a.agent_id, a.name or a.agent_id)
+            for a in self._registry.list_agents()
+        ]
+
+    def _on_registry_assign(
+        self, registry_id: str, agent_id: str, args: list[str]
+    ) -> None:
+        """Handle assign-to-agent from the registry panel."""
+        # Pre-check for duplicates synchronously (avoids QMessageBox in async)
+        config = self._registry.get(agent_id)
+        if not config:
+            return
+        existing_names = {s.name for s in config.mcp_servers}
+        if registry_id in existing_names:
+            QMessageBox.information(
+                self, "Already Assigned",
+                f"This server is already assigned to {config.name}."
+            )
+            return
+
+        asyncio.ensure_future(
+            self._do_registry_assign(registry_id, agent_id, args)
+        )
+
+    async def _do_registry_assign(
+        self, registry_id: str, agent_id: str, args: list[str]
+    ) -> None:
+        """Add a registry MCP server to an agent's config."""
+        try:
+            entry = await self._mcp_registry.get(registry_id)
+            if not entry:
+                return
+
+            config = self._registry.get(agent_id)
+            if not config:
+                return
+
+            from agora.core.models import MCPServerConfig
+
+            new_server = MCPServerConfig(
+                name=entry.registry_id,
+                command=entry.command,
+                args=args if args else list(entry.args),
+                env=dict(entry.env),
+                transport=entry.transport,
+            )
+            updated_servers = list(config.mcp_servers) + [new_server]
+
+            # Build updated config
+            updated = config.model_copy(update={"mcp_servers": updated_servers})
+
+            if self._config_manager:
+                await self._config_manager.save_and_reload(updated)
+
+            # Refresh workspace panel if it exists
+            if agent_id in self._workspace_panels:
+                self._workspace_panels[agent_id].update_config(updated)
+
+            self._status_bar.showMessage(
+                f"Assigned '{entry.name}' to {config.name}", 3000
+            )
+            logger.info(
+                "Assigned MCP server %s to agent %s", registry_id, agent_id
+            )
+        except Exception as e:
+            logger.exception("Failed to assign MCP server")
+            self._status_bar.showMessage(f"❌ Failed to assign server: {e}", 5000)
+
+    def _toggle_usage_panel(self) -> None:
+        """Show or hide the API usage dashboard panel."""
+        if self._usage_panel is not None:
+            if self._content_stack.currentWidget() == self._usage_panel:
+                self._return_to_active_agent()
+                return
+
+        if self._usage_panel is None:
+            tracker = self._orchestrator.usage_tracker
+            if tracker is None:
+                self._status_bar.showMessage("Usage tracking not available", 3000)
+                return
+            self._usage_panel = UsagePanel(usage_tracker=tracker)
+            self._content_stack.addWidget(self._usage_panel)
+
+        # Force a refresh when showing
+        asyncio.ensure_future(self._usage_panel.refresh())
+        self._content_stack.setCurrentWidget(self._usage_panel)
+        self._status_bar.showMessage("API Usage Dashboard", 3000)
+
+    def _open_broadcast_composer(self) -> None:
+        """Open the broadcast message composer dialog."""
+        dialog = BroadcastComposer(
+            bus=self._bus,
+            registry=self._registry,
+            parent=self,
+        )
+        dialog.exec()
+
+    # -----------------------------------------------------------------
+    # Workspace panel toggle (per-agent, from ChatWidget button)
+    # -----------------------------------------------------------------
+
+    def _on_workspace_toggled(self, agent_id: str, checked: bool) -> None:
+        """Handle the per-agent workspace toggle from ChatWidget."""
+        self._workspace_visible[agent_id] = checked
+        if agent_id in self._workspace_panels:
+            self._workspace_panels[agent_id].setVisible(checked)
+        mode = "shown" if checked else "hidden"
+        self._status_bar.showMessage(f"Workspace panel {mode}", 2000)
+
+    def _toggle_workspace_panel(self) -> None:
+        """Toggle workspace panel for the active agent (Ctrl+W shortcut)."""
+        if self._active_agent_id and self._active_agent_id in self._chat_widgets:
+            chat = self._chat_widgets[self._active_agent_id]
+            new_state = not self._workspace_visible.get(self._active_agent_id, False)
+            chat.set_workspace_checked(new_state)
+            self._on_workspace_toggled(self._active_agent_id, new_state)
+
+    # -----------------------------------------------------------------
+    # Config change handler (3.5.4)
+    # -----------------------------------------------------------------
+
+    def _on_config_changed(self, agent_id: str) -> None:
+        """Handle config save + hot-reload from the workspace settings tab.
+
+        Updates the in-memory agent dict and refreshes the sidebar.
+        """
+        config = self._registry.get(agent_id)
+        if config:
+            self._agents[agent_id] = config
+            # Update workspace panel's config reference
+            if agent_id in self._workspace_panels:
+                self._workspace_panels[agent_id].update_config(config)
+            # Refresh sidebar
+            self._populate_agent_list()
+            # Update status bar if this is the active agent
+            if agent_id == self._active_agent_id:
+                self._status_agent.setText(f"  {config.name}  ({config.model})")
+                mcp_count = len(config.mcp_servers)
+                if mcp_count:
+                    names = ", ".join(s.name for s in config.mcp_servers)
+                    self._status_mcp.setText(f"MCP: {names}")
+                else:
+                    self._status_mcp.setText("")
+            self._status_bar.showMessage(
+                f"Config reloaded: {config.name}", 3000
+            )
+            logger.info("Config changed for %s — UI updated", agent_id)
+
+    # -----------------------------------------------------------------
+    # Project & Directory handlers
+    # -----------------------------------------------------------------
+
+    def _populate_project_combo(self) -> None:
+        """Fill the project switcher combo box."""
+        self._project_combo.blockSignals(True)
+        self._project_combo.clear()
+        self._project_combo.addItem("All Agents", "_all")
+        if self._project_manager:
+            for p in self._project_manager.list_projects():
+                self._project_combo.addItem(p.name, p.project_id)
+        self._project_combo.blockSignals(False)
+
+    def _on_project_switched(self, index: int) -> None:
+        """Handle project combo box selection change."""
+        project_id = self._project_combo.itemData(index)
+        if not project_id or not self._project_manager:
+            return
+        self._project_manager.set_active(project_id)
+        self._populate_agent_list()
+        project = self._project_manager.active_project
+        self._status_bar.showMessage(f"Project: {project.name}", 3000)
+
+    def _open_agent_directory(self) -> None:
+        """Open the Agent Directory dialog."""
+        if not self._project_manager:
+            return
+        dialog = AgentDirectoryDialog(
+            registry=self._registry,
+            project_manager=self._project_manager,
+            parent=self,
+        )
+        dialog.team_changed.connect(self._populate_agent_list)
+        dialog.exec()
+
+    def _open_create_project(self) -> None:
+        """Open the Create Project dialog."""
+        if not self._project_manager:
+            return
+        dialog = ProjectDialog(
+            registry=self._registry,
+            project_manager=self._project_manager,
+            parent=self,
+        )
+        if dialog.exec() == ProjectDialog.DialogCode.Accepted:
+            config = dialog.get_result()
+            if config:
+                self._project_manager.save_project(config)
+                self._populate_project_combo()
+                # Switch to the new project
+                idx = self._project_combo.findData(config.project_id)
+                if idx >= 0:
+                    self._project_combo.setCurrentIndex(idx)
+
+    def _delete_current_project(self) -> None:
+        """Delete the currently selected project (agents are preserved)."""
+        if not self._project_manager:
+            return
+        project_id = self._project_combo.currentData()
+        if not project_id or project_id == "_all":
+            QMessageBox.information(
+                self, "Cannot Delete",
+                "Select a project to delete. The 'All Agents' view cannot be removed.",
+            )
+            return
+        project = self._project_manager.get_project(project_id)
+        if not project:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Delete Project",
+            f"Delete project '{project.name}'?\n\n"
+            f"This removes the project only — all {len(project.agent_ids)} "
+            f"agent(s) will be kept in the catalog.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self._project_manager.delete_project(project_id)
+            self._populate_project_combo()
+            # Reset to "All Agents"
+            self._project_combo.setCurrentIndex(0)
+            self._status_bar.showMessage(
+                f"Deleted project: {project.name}", 5000
+            )
+
+    # -----------------------------------------------------------------
+    # Agent add / remove (wizard dialogs)
+    # -----------------------------------------------------------------
+
+    def _add_agent(self) -> None:
+        """Open the Add Agent wizard."""
+        if not self._config_manager:
+            QMessageBox.warning(
+                self, "Not Ready",
+                "The system is still initializing. Please wait a moment."
+            )
+            return
+
+        existing_ids = list(self._agents.keys())
+        wizard = AddAgentWizard(existing_ids=existing_ids, parent=self)
+
+        if wizard.exec() == AddAgentWizard.DialogCode.Accepted:
+            config = wizard.build_config()
+            asyncio.ensure_future(self._finish_add_agent(config))
+
+    async def _finish_add_agent(self, config: AgentConfig) -> None:
+        """Create the agent via ConfigManager and refresh the UI."""
+        try:
+            path = await self._config_manager.create_agent(config)
+            self._agents[config.agent_id] = config
+
+            # Ensure workspace directory
+            if self._workspace:
+                self._workspace.ensure_workspace_dirs([config.agent_id])
+
+            self._populate_agent_list()
+
+            # Select the new agent
+            for i in range(self._agent_list.count()):
+                item = self._agent_list.item(i)
+                if item.data(Qt.ItemDataRole.UserRole) == config.agent_id:
+                    self._agent_list.setCurrentItem(item)
+                    break
+
+            self._status_bar.showMessage(
+                f"✅ Created agent: {config.name} → {path.name}", 5000
+            )
+            logger.info("Created agent via wizard: %s", config.agent_id)
+
+        except ValueError as e:
+            QMessageBox.warning(self, "Creation Failed", str(e))
+        except Exception:
+            logger.exception("Failed to create agent")
+            QMessageBox.critical(
+                self, "Error", "Failed to create agent. Check logs for details."
+            )
+
+    def _remove_agent(self) -> None:
+        """Open the Delete Agent confirmation dialog."""
+        if not self._config_manager:
+            return
+
+        current = self._agent_list.currentItem()
+        if current is None:
+            QMessageBox.information(
+                self, "No Selection",
+                "Please select an agent in the sidebar first."
+            )
+            return
+
+        agent_id = current.data(Qt.ItemDataRole.UserRole)
+        config = self._agents.get(agent_id)
+        if config is None:
+            return
+
+        yaml_path = self._config_manager._yaml_path(agent_id)
+
+        dialog = DeleteAgentDialog(
+            config=config,
+            yaml_path=yaml_path,
+            parent=self,
+        )
+
+        if dialog.exec() == DeleteAgentDialog.DialogCode.Accepted:
+            asyncio.ensure_future(self._finish_remove_agent(agent_id))
+
+    async def _finish_remove_agent(self, agent_id: str) -> None:
+        """Delete the agent via ConfigManager and refresh the UI."""
+        try:
+            name = self._agents.get(agent_id, AgentConfig(
+                agent_id=agent_id, name=agent_id,
+                description="", capabilities=[], system_prompt="",
+            )).name
+
+            await self._config_manager.delete_agent(agent_id)
+
+            # Clean up UI state
+            if agent_id in self._agents:
+                del self._agents[agent_id]
+            if agent_id in self._chat_widgets:
+                widget = self._chat_widgets.pop(agent_id)
+                await widget.release()
+            if agent_id in self._workspace_panels:
+                del self._workspace_panels[agent_id]
+            if agent_id in self._workspace_visible:
+                del self._workspace_visible[agent_id]
+            if agent_id in self._agent_splitters:
+                splitter = self._agent_splitters.pop(agent_id)
+                self._content_stack.removeWidget(splitter)
+                splitter.deleteLater()
+            if agent_id in self._unread_counts:
+                del self._unread_counts[agent_id]
+
+            if self._active_agent_id == agent_id:
+                self._active_agent_id = None
+                self._status_agent.setText("No agent selected")
+                self._status_mcp.setText("")
+                self._content_stack.setCurrentIndex(0)  # placeholder
+
+            self._populate_agent_list()
+            self._status_bar.showMessage(
+                f"🗑️ Deleted agent: {name}", 5000
+            )
+            logger.info("Deleted agent via wizard: %s", agent_id)
+
+        except Exception:
+            logger.exception("Failed to delete agent")
+            QMessageBox.critical(
+                self, "Error", "Failed to delete agent. Check logs for details."
+            )
+
+    # -----------------------------------------------------------------
+    # Approval panel (3.4.2)
+    # -----------------------------------------------------------------
+
+    def _toggle_approval_panel(self) -> None:
+        """Show or hide the approval panel."""
+        if self._approval_panel is not None:
+            if self._content_stack.currentWidget() == self._approval_panel:
+                self._return_to_active_agent()
+                return
+
+        if self._approval_panel is None:
+            self._approval_panel = ApprovalPanel(
+                bus=self._bus,
+                orchestrator=self._orchestrator,
+            )
+            self._approval_panel.pending_count_changed.connect(
+                self._on_pending_count_changed
+            )
+            self._content_stack.addWidget(self._approval_panel)
+
+        self._content_stack.setCurrentWidget(self._approval_panel)
+        self._status_bar.showMessage("Message Approval Panel", 3000)
+
+    def _on_approval_needed(self, message: BusMessage) -> None:
+        """Callback from orchestrator when a message needs approval.
+
+        Updates the toolbar badge and status bar.
+        """
+        logger.info(
+            "Approval needed: %s → %s (%s)",
+            message.source_agent, message.target_agent, message.subject,
+        )
+        # Force a refresh of the approval panel if it exists
+        if self._approval_panel:
+            asyncio.ensure_future(self._approval_panel.refresh())
+
+    def _on_pending_count_changed(self, count: int) -> None:
+        """Update toolbar badge and status bar with pending count."""
+        if count > 0:
+            self._approval_action.setText(f"🛡️ Approval ({count})")
+            self._status_approval.setText(f"⏳ {count} pending")
+        else:
+            self._approval_action.setText("🛡️ Approval")
+            self._status_approval.setText("")
+
+    # -----------------------------------------------------------------
+    # Supervision toggle (3.4.3)
+    # -----------------------------------------------------------------
+
+    def _on_supervision_toggled(self, checked: bool) -> None:
+        """Handle the supervision toggle button.
+
+        Toggles supervision for the currently selected agent.
+        """
+        if self._active_agent_id:
+            self._orchestrator.set_supervised(self._active_agent_id, checked)
+            self._update_supervision_display()
+            mode = "supervised" if checked else "autonomous"
+            self._status_bar.showMessage(
+                f"{self._active_agent_id}: {mode}", 3000
+            )
+
+    def _update_supervision_display(self) -> None:
+        """Update all supervision-related UI elements."""
+        # Update toolbar button text
+        if self._active_agent_id:
+            supervised = self._orchestrator.is_supervised(self._active_agent_id)
+            # Block signals to avoid re-triggering toggle
+            self._supervision_action.blockSignals(True)
+            self._supervision_action.setChecked(supervised)
+            self._supervision_action.blockSignals(False)
+            self._supervision_action.setText(
+                "🔒 Supervised" if supervised else "🔓 Unsupervised"
+            )
+
+        # Update status bar with global supervision count
+        supervised_set = self._orchestrator.get_supervised_agents()
+        if supervised_set:
+            self._status_supervision.setText(
+                f"🔒 {len(supervised_set)} supervised"
+            )
+        else:
+            self._status_supervision.setText("")
+
+        # Update sidebar icons
+        self._update_sidebar_icons()
+
+    def _update_sidebar_icons(self) -> None:
+        """Update sidebar items with supervision lock icons and unread badges."""
+        supervised_set = self._orchestrator.get_supervised_agents()
+        for i in range(self._agent_list.count()):
+            item = self._agent_list.item(i)
+            agent_id = item.data(Qt.ItemDataRole.UserRole)
+            config = self._agents.get(agent_id)
+            if config is None:
+                continue
+            display_name = config.name or agent_id
+
+            # Build prefix: lock icon
+            prefix = "🔒 " if agent_id in supervised_set else ""
+
+            # Build suffix: unread count
+            unread = self._unread_counts.get(agent_id, 0)
+            suffix = f"  📨 {unread}" if unread > 0 else ""
+
+            item.setText(f"{prefix}{display_name}{suffix}")
+
+    # -----------------------------------------------------------------
+    # Unread message polling
+    # -----------------------------------------------------------------
+
+    def _build_unread_timer(self) -> None:
+        """Start a timer to poll for unread bus messages per agent."""
+        self._unread_timer = QTimer(self)
+        self._unread_timer.timeout.connect(
+            lambda: asyncio.ensure_future(self._check_unread_messages())
+        )
+        self._unread_timer.start(3000)  # Every 3 seconds
+
+    async def _check_unread_messages(self) -> None:
+        """Poll the bus for pending (queued) messages per agent and update sidebar."""
+        try:
+            changed = False
+            for agent_id in self._agents:
+                pending = await self._bus.get_pending(agent_id)
+                count = len(pending)
+                old_count = self._unread_counts.get(agent_id, 0)
+                if count != old_count:
+                    self._unread_counts[agent_id] = count
+                    changed = True
+
+            if changed:
+                self._update_sidebar_icons()
+        except Exception:
+            logger.exception("Failed to check unread messages")
+
+    def _clear_active_chat(self) -> None:
+        """Clear conversation history for the active agent (Ctrl+L)."""
+        if self._active_agent_id and self._active_agent_id in self._chat_widgets:
+            chat = self._chat_widgets[self._active_agent_id]
+            chat._on_clear_clicked()
+
+    def _return_to_chat(self) -> None:
+        """Return focus to the active chat input (Escape)."""
+        if self._active_agent_id and self._active_agent_id in self._chat_widgets:
+            chat = self._chat_widgets[self._active_agent_id]
+            self._content_stack.setCurrentWidget(chat)
+            chat._input.setFocus()
+
+    # -----------------------------------------------------------------
+    # Cleanup
+    # -----------------------------------------------------------------
+
+    def closeEvent(self, event) -> None:  # noqa: N802 — Qt override
+        """Clean up backend resources on window close."""
+        logger.info("Shutting down Agora…")
+        # Schedule async cleanup
+        asyncio.ensure_future(self._shutdown())
+        event.accept()
+
+    async def _shutdown(self) -> None:
+        """Release all backend resources."""
+        try:
+            # Stop panel timers
+            if self._bus_viewer:
+                self._bus_viewer.stop()
+            if self._mcp_dashboard:
+                self._mcp_dashboard.stop()
+            if self._approval_panel:
+                self._approval_panel.stop()
+            if self._usage_panel:
+                self._usage_panel.stop()
+            if self._usage_status:
+                self._usage_status.stop()
+            if hasattr(self, "_unread_timer"):
+                self._unread_timer.stop()
+
+            # Release all chat widget runtimes
+            for chat in self._chat_widgets.values():
+                await chat.release()
+            self._chat_widgets.clear()
+
+            await self._orchestrator.release_all()
+        except Exception:
+            logger.exception("Error releasing runtimes during shutdown")
+
+        # Close database synchronously to avoid aiosqlite's worker
+        # thread racing with Qt event loop teardown
+        self._db.close_sync()
+
+        logger.info("Backend shutdown complete")

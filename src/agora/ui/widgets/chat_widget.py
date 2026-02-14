@@ -1,0 +1,1134 @@
+"""Chat Widget — real-time streaming conversation with an Agora agent.
+
+Self-contained widget that handles:
+- Scrollable message display (user vs assistant, visually distinct)
+- Text input with Enter-to-send, Shift+Enter for newline
+- Token-by-token streaming via AgentRuntime's async generator
+- Tool-use round indicators shown inline
+- Thinking/loading indicator while waiting for first token
+- Conversation history loading from DB
+- File attachments: clipboard paste (Ctrl+V), drag-and-drop, 📎 button
+
+Milestone 3.2 deliverable. File attachments added in F2.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import concurrent.futures
+import logging
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt, QTimer, Signal
+from PySide6.QtGui import QFont, QImage, QKeyEvent, QKeySequence, QPixmap, QShortcut
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from agora.core.attachments import Attachment, AttachmentManager
+from agora.ui.widgets.voice_controls import RecordingIndicator
+
+if TYPE_CHECKING:
+    from agora.core.models import AgentConfig
+    from agora.core.orchestrator import Orchestrator
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Shared style constants
+# ---------------------------------------------------------------------------
+
+_USER_BUBBLE_STYLE = (
+    "background-color: #2563eb; color: white; "
+    "border-radius: 12px; padding: 10px 14px; "
+    "margin: 2px 0px 2px 0px;"
+)
+
+_ASSISTANT_BUBBLE_STYLE = (
+    "background-color: #374151; color: #e5e7eb; "
+    "border-radius: 12px; padding: 10px 14px; "
+    "margin: 2px 0px 2px 0px;"
+)
+
+_TOOL_INDICATOR_STYLE = (
+    "color: #f59e0b; font-style: italic; "
+    "padding: 4px 14px; margin: 2px 0px;"
+)
+
+_THINKING_STYLE = (
+    "color: #9ca3af; font-style: italic; "
+    "padding: 4px 14px; margin: 2px 0px;"
+)
+
+
+# ---------------------------------------------------------------------------
+# Message bubble widget
+# ---------------------------------------------------------------------------
+
+class _MessageBubble(QWidget):
+    """A single chat message bubble (user or assistant).
+
+    Uses an HBoxLayout with a stretch spacer to push user messages
+    right while preserving full word-wrap capability.
+    """
+
+    def __init__(self, role: str, text: str = "", parent: QWidget | None = None):
+        super().__init__(parent)
+        self.role = role
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(0, 2, 0, 2)
+        self._layout.setSpacing(0)
+
+        self._label = QLabel(text)
+        self._label.setWordWrap(True)
+        self._label.setTextFormat(Qt.TextFormat.PlainText)
+        self._label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        self._label.setCursor(Qt.CursorShape.IBeamCursor)
+        self._label.setFont(QFont("Sans", 11))
+        self._label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum
+        )
+
+        if role == "user":
+            self._label.setStyleSheet(_USER_BUBBLE_STYLE)
+            # Spacer pushes bubble right; stretch ratio gives label ~75% width
+            self._layout.addStretch(1)
+            self._layout.addWidget(self._label, 3)
+        else:
+            self._label.setStyleSheet(_ASSISTANT_BUBBLE_STYLE)
+            self._layout.addWidget(self._label)
+
+    def append_text(self, text: str) -> None:
+        """Append text to this bubble (for streaming)."""
+        self._label.setText(self._label.text() + text)
+        # Force the container to recalculate geometry after text change
+        self._label.updateGeometry()
+
+    def set_text(self, text: str) -> None:
+        """Replace the full text."""
+        self._label.setText(text)
+
+    def get_text(self) -> str:
+        return self._label.text()
+
+
+# ---------------------------------------------------------------------------
+# Chat input area with Enter/Shift+Enter handling
+# ---------------------------------------------------------------------------
+
+class _ChatInput(QTextEdit):
+    """Text input that sends on Enter, inserts newline on Shift+Enter.
+
+    Also intercepts clipboard paste to capture images (screenshots).
+    """
+
+    image_pasted = Signal(QImage)  # Emitted when user pastes an image
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._send_callback: callable | None = None
+        self.setPlaceholderText("Type a message… (Enter to send, Shift+Enter for newline)")
+        self.setFont(QFont("Sans", 11))
+        self.setMaximumHeight(120)
+        self.setMinimumHeight(40)
+        self.setAcceptRichText(False)
+
+    def set_send_callback(self, callback: callable) -> None:
+        self._send_callback = callback
+
+    def canInsertFromMimeData(self, source) -> bool:  # noqa: N802
+        """Accept image data from clipboard."""
+        if source.hasImage():
+            return True
+        return super().canInsertFromMimeData(source)
+
+    def insertFromMimeData(self, source) -> None:  # noqa: N802
+        """Intercept paste: capture images, pass text through normally."""
+        if source.hasImage():
+            image = QImage(source.imageData())
+            if not image.isNull():
+                self.image_pasted.emit(image)
+                return
+        super().insertFromMimeData(source)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if (
+            event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+            and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+        ):
+            if self._send_callback:
+                self._send_callback()
+            return
+        super().keyPressEvent(event)
+
+
+# ---------------------------------------------------------------------------
+# Attachment preview strip (shown above input when files are pending)
+# ---------------------------------------------------------------------------
+
+_PREVIEW_STRIP_STYLE = (
+    "background-color: #1f2937; border-top: 1px solid #374151; "
+    "padding: 6px 12px;"
+)
+
+_PREVIEW_THUMB_STYLE = (
+    "border: 2px solid #4b5563; border-radius: 6px; padding: 2px;"
+)
+
+_PREVIEW_REMOVE_STYLE = (
+    "color: #ef4444; font-weight: bold; border: none; "
+    "background: transparent; padding: 0px 4px; font-size: 14px;"
+)
+
+
+class _AttachmentPreviewStrip(QWidget):
+    """Horizontal strip of pending attachment thumbnails with ✕ buttons.
+
+    Sits between the scroll area and input box, hidden when empty.
+    """
+
+    attachment_removed = Signal(int)  # Emitted with the index to remove
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(12, 4, 12, 4)
+        self._layout.setSpacing(8)
+        self._layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.setStyleSheet(_PREVIEW_STRIP_STYLE)
+        self.hide()
+
+    def update_previews(self, attachments: list[Attachment]) -> None:
+        """Rebuild the preview strip from the current attachment list."""
+        # Clear existing
+        while self._layout.count() > 0:
+            item = self._layout.takeAt(0)
+            w = item.widget()
+            if w:
+                w.setParent(None)
+                w.deleteLater()
+
+        if not attachments:
+            self.hide()
+            return
+
+        for idx, att in enumerate(attachments):
+            item_widget = QWidget()
+            item_layout = QVBoxLayout(item_widget)
+            item_layout.setContentsMargins(0, 0, 0, 0)
+            item_layout.setSpacing(2)
+
+            # Thumbnail or file icon
+            if att.media_type.startswith("image/"):
+                pixmap = QPixmap()
+                pixmap.loadFromData(att.data)
+                thumb = pixmap.scaled(
+                    64, 64,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                thumb_label = QLabel()
+                thumb_label.setPixmap(thumb)
+                thumb_label.setStyleSheet(_PREVIEW_THUMB_STYLE)
+            else:
+                # Non-image (PDF etc) — show icon + name
+                thumb_label = QLabel(f"📄 {att.filename[:12]}")
+                thumb_label.setFont(QFont("Sans", 9))
+                thumb_label.setStyleSheet(
+                    _PREVIEW_THUMB_STYLE + " color: #e5e7eb; padding: 8px;"
+                )
+
+            item_layout.addWidget(thumb_label, alignment=Qt.AlignmentFlag.AlignCenter)
+
+            # ✕ remove button
+            remove_btn = QPushButton("✕")
+            remove_btn.setFixedSize(20, 20)
+            remove_btn.setStyleSheet(_PREVIEW_REMOVE_STYLE)
+            remove_btn.setToolTip(f"Remove {att.filename}")
+            # Capture idx in closure
+            remove_btn.clicked.connect(lambda checked, i=idx: self.attachment_removed.emit(i))
+            item_layout.addWidget(remove_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+
+            self._layout.addWidget(item_widget)
+
+        self.show()
+
+
+# ---------------------------------------------------------------------------
+# ChatWidget — the main deliverable
+# ---------------------------------------------------------------------------
+
+class ChatWidget(QWidget):
+    """Full chat interface for a single agent.
+
+    Manages its own runtime lifecycle (lazy — created on first message).
+    Displays streaming responses token-by-token, shows tool-use
+    indicators inline, and preserves chat state when the user switches
+    between agents via the QStackedWidget in MainWindow.
+    """
+
+    workspace_toggled = Signal(bool)  # emitted when user clicks Workspace button
+
+    def __init__(
+        self,
+        agent_id: str,
+        config: AgentConfig,
+        orchestrator: Orchestrator,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self._agent_id = agent_id  # Used by MainWindow for panel lookup
+        self._config = config
+        self._orchestrator = orchestrator
+        self._runtime = None  # Lazy — created on first send
+        self._is_streaming = False
+
+        # Pending file attachments (accumulated before send)
+        self._pending_attachments: list[Attachment] = []
+
+        # Voice state
+        self._recorder = None       # AudioRecorder — created lazily
+        self._player = None         # AudioPlayer — created lazily
+        self._tts_client = None     # TTSClient — created lazily
+        self._stt_client = None     # STTClient — created lazily
+        self._tts_enabled = False   # Auto-read responses aloud
+        self._voice_available = True  # Set False if services unavailable
+
+        self._build_ui()
+
+    # -----------------------------------------------------------------
+    # UI construction
+    # -----------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        # -- Agent info header -----------------------------------------------
+        header = QWidget()
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(12, 8, 12, 8)
+        name_label = QLabel(f"<b>{self._config.name or self._agent_id}</b>")
+        name_label.setFont(QFont("Sans", 12))
+        caps_text = ", ".join(self._config.capabilities[:3])
+        if len(self._config.capabilities) > 3:
+            caps_text += "…"
+        caps_label = QLabel(f"<span style='color: gray;'>{caps_text}</span>")
+        header_layout.addWidget(name_label)
+        header_layout.addWidget(caps_label, 1)
+
+        # -- Provider status indicator (V2) --------------------------------
+        pcfg = self._config.get_provider_config()
+        provider_display = self._provider_display_name(pcfg)
+        self._provider_label = QLabel(
+            f"<span style='color: #9ca3af;'>{provider_display} · {pcfg.model}</span>"
+        )
+        self._provider_label.setFont(QFont("Sans", 9))
+        header_layout.addWidget(self._provider_label)
+
+        self._status_dot = QLabel("●")
+        self._status_dot.setFont(QFont("Sans", 10))
+        self._status_dot.setStyleSheet("color: #fbbf24;")   # yellow = checking
+        self._status_dot.setToolTip("Provider: checking…")
+        header_layout.addWidget(self._status_dot)
+
+        # Warning banner (hidden by default)
+        self._provider_warning = QLabel(
+            "⚠ Provider unreachable — messages may fail"
+        )
+        self._provider_warning.setStyleSheet(
+            "background-color: #78350f; color: #fbbf24; "
+            "padding: 4px 12px; font-size: 11px;"
+        )
+        self._provider_warning.setVisible(False)
+
+        # Fire background health check
+        QTimer.singleShot(500, self._check_provider_health)
+
+        # Message count indicator
+        self._msg_count_label = QLabel("")
+        self._msg_count_label.setFont(QFont("Sans", 9))
+        self._msg_count_label.setStyleSheet("color: #9ca3af; padding-right: 8px;")
+        header_layout.addWidget(self._msg_count_label)
+
+        # Clear history button
+        self._clear_btn = QPushButton("🗑 Clear")
+        self._clear_btn.setFixedHeight(28)
+        self._clear_btn.setFont(QFont("Sans", 9))
+        self._clear_btn.setToolTip("Clear conversation history (Ctrl+L)")
+        self._clear_btn.clicked.connect(self._on_clear_clicked)
+        header_layout.addWidget(self._clear_btn)
+
+        # TTS auto-read toggle
+        self._tts_btn = QPushButton("🔇 TTS")
+        self._tts_btn.setFixedHeight(28)
+        self._tts_btn.setFont(QFont("Sans", 9))
+        self._tts_btn.setCheckable(True)
+        self._tts_btn.setToolTip("Read agent responses aloud")
+        self._tts_btn.toggled.connect(self._on_tts_toggled)
+        header_layout.addWidget(self._tts_btn)
+
+        # Workspace panel toggle (per-agent)
+        self._workspace_btn = QPushButton("📂 Workspace")
+        self._workspace_btn.setFixedHeight(28)
+        self._workspace_btn.setFont(QFont("Sans", 9))
+        self._workspace_btn.setCheckable(True)
+        self._workspace_btn.setToolTip("Toggle workspace panel — instructions, files, config (Ctrl+W)")
+        self._workspace_btn.toggled.connect(self.workspace_toggled.emit)
+        header_layout.addWidget(self._workspace_btn)
+
+        header.setStyleSheet("background-color: palette(dark);")
+        layout.addWidget(header)
+        layout.addWidget(self._provider_warning)
+
+        # -- Message scroll area -------------------------------------------
+        self._scroll_area = QScrollArea()
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+
+        self._messages_container = QWidget()
+        self._messages_layout = QVBoxLayout(self._messages_container)
+        self._messages_layout.setContentsMargins(12, 12, 12, 12)
+        self._messages_layout.setSpacing(8)
+        self._messages_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        self._scroll_area.setWidget(self._messages_container)
+        layout.addWidget(self._scroll_area, 1)
+
+        # Auto-scroll: whenever the scrollable range grows, snap to bottom
+        self._auto_scroll = True
+        self._scroll_area.verticalScrollBar().rangeChanged.connect(
+            self._on_scroll_range_changed
+        )
+
+        # -- Recording indicator (hidden by default) ----------------------
+        self._recording_indicator = RecordingIndicator()
+        layout.addWidget(self._recording_indicator)
+
+        # -- Attachment preview strip (hidden by default) -----------------
+        self._preview_strip = _AttachmentPreviewStrip()
+        self._preview_strip.attachment_removed.connect(self._on_attachment_removed)
+        layout.addWidget(self._preview_strip)
+
+        # -- Input area ---------------------------------------------------
+        input_container = QWidget()
+        input_layout = QHBoxLayout(input_container)
+        input_layout.setContentsMargins(12, 8, 12, 8)
+        input_layout.setSpacing(8)
+
+        # 📎 Attach button
+        self._attach_btn = QPushButton("📎")
+        self._attach_btn.setFixedWidth(36)
+        self._attach_btn.setFixedHeight(36)
+        self._attach_btn.setFont(QFont("Sans", 14))
+        self._attach_btn.setToolTip("Attach files (images, PDFs)")
+        self._attach_btn.clicked.connect(self._on_attach_clicked)
+        input_layout.addWidget(self._attach_btn)
+
+        self._input = _ChatInput()
+        self._input.set_send_callback(self._on_send_clicked)
+        self._input.image_pasted.connect(self._on_image_pasted)
+        input_layout.addWidget(self._input, 1)
+
+        # Mic button — push-to-talk (hold to record)
+        self._mic_btn = QPushButton("🎤")
+        self._mic_btn.setFixedWidth(42)
+        self._mic_btn.setFixedHeight(36)
+        self._mic_btn.setFont(QFont("Sans", 14))
+        self._mic_btn.setToolTip("Push-to-talk (hold to record, or Ctrl+Space)")
+        self._mic_btn.pressed.connect(self._on_mic_pressed)
+        self._mic_btn.released.connect(self._on_mic_released)
+        input_layout.addWidget(self._mic_btn)
+
+        self._send_btn = QPushButton("Send")
+        self._send_btn.setFixedWidth(70)
+        self._send_btn.setFixedHeight(36)
+        self._send_btn.setFont(QFont("Sans", 11))
+        self._send_btn.clicked.connect(self._on_send_clicked)
+        input_layout.addWidget(self._send_btn)
+
+        layout.addWidget(input_container)
+
+        # -- Keyboard shortcut: Ctrl+Space for push-to-talk ---------------
+        self._voice_shortcut = QShortcut(QKeySequence("Ctrl+Space"), self)
+        self._voice_shortcut.activated.connect(self._on_voice_shortcut)
+
+    # -----------------------------------------------------------------
+    # Message display helpers
+    # -----------------------------------------------------------------
+
+    def _add_message_bubble(self, role: str, text: str) -> _MessageBubble:
+        """Add a complete message bubble to the chat area."""
+        bubble = _MessageBubble(role, text)
+        self._messages_layout.addWidget(bubble)
+        self._scroll_to_bottom()
+        return bubble
+
+    def _add_streaming_bubble(self) -> _MessageBubble:
+        """Add an empty assistant bubble for streaming into."""
+        bubble = _MessageBubble("assistant", "")
+        self._messages_layout.addWidget(bubble)
+        self._scroll_to_bottom()
+        return bubble
+
+    def _add_tool_indicator(self, text: str) -> QLabel:
+        """Add an inline tool-use indicator."""
+        label = QLabel(text)
+        label.setFont(QFont("Sans", 10))
+        label.setStyleSheet(_TOOL_INDICATOR_STYLE)
+        label.setWordWrap(True)
+        self._messages_layout.addWidget(label)
+        self._scroll_to_bottom()
+        return label
+
+    def _add_thinking_indicator(self) -> QLabel:
+        """Add a 'thinking...' indicator."""
+        label = QLabel("⏳ Thinking…")
+        label.setFont(QFont("Sans", 10))
+        label.setStyleSheet(_THINKING_STYLE)
+        label.setObjectName("thinking_indicator")
+        self._messages_layout.addWidget(label)
+        self._scroll_to_bottom()
+        return label
+
+    def _add_image_from_base64(
+        self, b64_data: str, media_type: str, role: str
+    ) -> None:
+        """Add an inline image thumbnail from base64 data."""
+        raw = base64.b64decode(b64_data)
+        pixmap = QPixmap()
+        pixmap.loadFromData(raw)
+        if pixmap.isNull():
+            self._add_tool_indicator("⚠ Could not render image")
+            return
+        self._add_pixmap_thumbnail(pixmap, role)
+
+    def _add_attachment_display(self, att: Attachment, role: str) -> None:
+        """Display an attachment inline (thumbnail for images, label for docs)."""
+        if att.media_type.startswith("image/"):
+            pixmap = QPixmap()
+            pixmap.loadFromData(att.data)
+            if not pixmap.isNull():
+                self._add_pixmap_thumbnail(pixmap, role)
+        else:
+            self._add_document_indicator(att.filename, role)
+
+    def _add_pixmap_thumbnail(self, pixmap: QPixmap, role: str) -> None:
+        """Add a scaled image thumbnail to the chat area."""
+        max_width = 300
+        if pixmap.width() > max_width:
+            pixmap = pixmap.scaledToWidth(
+                max_width,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+
+        container = QWidget()
+        h_layout = QHBoxLayout(container)
+        h_layout.setContentsMargins(0, 2, 0, 2)
+        h_layout.setSpacing(0)
+
+        label = QLabel()
+        label.setPixmap(pixmap)
+        label.setStyleSheet(
+            "border: 1px solid #4b5563; border-radius: 8px; padding: 4px;"
+        )
+
+        if role == "user":
+            h_layout.addStretch(1)
+            h_layout.addWidget(label, 3)
+        else:
+            h_layout.addWidget(label)
+
+        self._messages_layout.addWidget(container)
+        self._scroll_to_bottom()
+
+    def _add_document_indicator(self, filename: str, role: str) -> None:
+        """Add a document attachment indicator (📄 filename)."""
+        label_text = f"📄 {filename}"
+        bubble = _MessageBubble(role, label_text)
+        self._messages_layout.addWidget(bubble)
+        self._scroll_to_bottom()
+
+    def _remove_thinking_indicator(self) -> None:
+        """Remove the thinking indicator if present."""
+        for i in range(self._messages_layout.count()):
+            widget = self._messages_layout.itemAt(i).widget()
+            if widget and widget.objectName() == "thinking_indicator":
+                widget.setParent(None)
+                widget.deleteLater()
+                return
+
+    def _on_scroll_range_changed(self, _min: int, _max: int) -> None:
+        """Auto-scroll to bottom whenever content height changes.
+
+        Deferred via QTimer.singleShot(0) so the scroll happens AFTER
+        Qt has fully completed the current layout pass.
+        """
+        if self._auto_scroll:
+            QTimer.singleShot(0, self._do_scroll_to_bottom)
+
+    def _do_scroll_to_bottom(self) -> None:
+        """Set scrollbar to maximum (called after layout is settled)."""
+        sb = self._scroll_area.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _scroll_to_bottom(self) -> None:
+        """Request a scroll-to-bottom on next event loop tick."""
+        self._auto_scroll = True
+        QTimer.singleShot(0, self._do_scroll_to_bottom)
+
+    def _update_msg_count(self) -> None:
+        """Update the message count indicator in the header."""
+        if self._runtime:
+            count = len(self._runtime._history)
+            if count:
+                self._msg_count_label.setText(f"{count} messages")
+            else:
+                self._msg_count_label.setText("")
+        else:
+            self._msg_count_label.setText("")
+
+    # -----------------------------------------------------------------
+    # Provider health (V2)
+    # -----------------------------------------------------------------
+
+    @staticmethod
+    def _provider_display_name(pcfg) -> str:
+        """Human-readable short name for a provider type."""
+        ptype = pcfg.provider_type
+        if ptype == "anthropic":
+            return "Claude"
+        if ptype == "ollama":
+            return "Ollama"
+        if ptype == "openai_compatible":
+            ep = (pcfg.endpoint or "").lower()
+            if "gemini" in ep:
+                return "Gemini"
+            if "groq" in ep:
+                return "Groq"
+            if "openai" in ep:
+                return "OpenAI"
+            return "API"
+        return ptype.capitalize()
+
+    def _check_provider_health(self) -> None:
+        """Run a provider health-check in a background thread.
+
+        CRITICAL: PySide6 installs a custom asyncio event-loop policy that
+        breaks subprocess creation (e.g. MCP servers).  Health checks are
+        therefore run in a separate thread with a fresh SelectorEventLoop,
+        keeping the main Qt event loop completely uninvolved.
+        """
+
+        config_snapshot = self._config  # immutable Pydantic model — safe
+
+        def _do_check() -> bool:
+            loop = asyncio.new_event_loop()
+            try:
+                from agora.providers.factory import create_provider
+                pcfg = config_snapshot.get_provider_config()
+                provider = create_provider(pcfg)
+                loop.run_until_complete(provider.connect())
+                ok = loop.run_until_complete(provider.health_check())
+                loop.run_until_complete(provider.disconnect())
+                return ok
+            except Exception as exc:
+                logger.debug(
+                    "Health-check failed for %s: %s", self._agent_id, exc
+                )
+                return False
+            finally:
+                loop.close()
+
+        def _on_done(fut: concurrent.futures.Future) -> None:
+            try:
+                healthy = fut.result()
+            except Exception:
+                healthy = False
+            # Bounce UI update to main thread
+            QTimer.singleShot(0, lambda: self._apply_health_status(healthy))
+
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = pool.submit(_do_check)
+        future.add_done_callback(_on_done)
+
+    def _apply_health_status(self, healthy: bool) -> None:
+        """Update the status dot and warning banner (runs on main thread)."""
+        if healthy:
+            self._status_dot.setStyleSheet("color: #10b981;")  # green
+            self._status_dot.setToolTip("Provider: online")
+            self._provider_warning.setVisible(False)
+            logger.info("Provider healthy for %s", self._agent_id)
+        else:
+            self._status_dot.setStyleSheet("color: #ef4444;")  # red
+            self._status_dot.setToolTip("Provider: unreachable")
+            self._provider_warning.setVisible(True)
+            logger.warning("Provider unreachable for %s", self._agent_id)
+
+    # -----------------------------------------------------------------
+    # History actions
+    # -----------------------------------------------------------------
+
+    def _on_clear_clicked(self) -> None:
+        """Handle the Clear button — show confirmation then clear."""
+        if self._runtime is None or not self._runtime._history:
+            return
+
+        count = len(self._runtime._history)
+        reply = QMessageBox.question(
+            self,
+            "Clear History",
+            f"Delete {count} message(s) for {self._config.name}?\n\n"
+            "This cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            asyncio.ensure_future(self._clear_history())
+
+    async def _clear_history(self) -> None:
+        """Clear conversation history from DB and UI."""
+        if self._runtime is None:
+            return
+
+        deleted = await self._runtime.clear_history()
+        logger.info("Cleared %d messages for %s", deleted, self._agent_id)
+
+        # Remove all message bubbles and tool indicators from the UI
+        while self._messages_layout.count() > 0:
+            item = self._messages_layout.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.setParent(None)
+                widget.deleteLater()
+
+        self._update_msg_count()
+
+    # -----------------------------------------------------------------
+    # Runtime lifecycle (lazy)
+    # -----------------------------------------------------------------
+
+    async def _ensure_runtime(self) -> None:
+        """Create the runtime on first use (lazy initialization)."""
+        if self._runtime is not None:
+            return
+
+        logger.info("Creating runtime for %s (first message)", self._agent_id)
+        self._runtime = await self._orchestrator.get_runtime(self._agent_id)
+
+        # Wire up tool-call callback so we show tool activity inline
+        self._runtime.on_tool_call = self._on_tool_call
+
+    def _on_tool_call(self, tool_name: str, tool_input: dict) -> None:
+        """Callback invoked by runtime when a tool is called."""
+        # Summarize the input for display
+        if tool_name == "send_bus_message":
+            target = tool_input.get("target_agent", "?")
+            subject = tool_input.get("subject", "")
+            display = f"⚙ Sending bus message → {target}: {subject}"
+        else:
+            # MCP tool — show name and abbreviated input
+            input_preview = str(tool_input)[:80]
+            display = f"⚙ Calling {tool_name}({input_preview}…)"
+
+        self._add_tool_indicator(display)
+
+    # -----------------------------------------------------------------
+    # Attachment handling
+    # -----------------------------------------------------------------
+
+    def _on_image_pasted(self, image: QImage) -> None:
+        """Handle an image pasted from clipboard (e.g., screenshot)."""
+        att = self._qimage_to_attachment(image, "clipboard_paste.png")
+        if att:
+            self._add_pending_attachment(att)
+
+    def _on_attach_clicked(self) -> None:
+        """Open file dialog to select attachments."""
+        file_filter = "Supported Files (*.png *.jpg *.jpeg *.gif *.webp *.pdf)"
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Attach Files", "", file_filter,
+        )
+        for path_str in paths:
+            path = Path(path_str)
+            media_type = AttachmentManager.guess_media_type(path)
+            if not media_type:
+                logger.warning("Unsupported file type: %s", path)
+                continue
+
+            try:
+                data = path.read_bytes()
+            except OSError as e:
+                logger.error("Failed to read %s: %s", path, e)
+                continue
+
+            att = Attachment(
+                filename=path.name,
+                media_type=media_type,
+                data=data,
+            )
+            self._add_pending_attachment(att)
+
+    def _add_pending_attachment(self, att: Attachment) -> None:
+        """Validate and add an attachment to the pending list."""
+        # Quick validation
+        mgr = self._get_attachment_manager()
+        if mgr:
+            error = mgr.validate(att)
+            if error:
+                logger.warning("Attachment rejected: %s", error)
+                self._add_tool_indicator(f"⚠ {error}")
+                return
+
+        from agora.core.attachments import MAX_ATTACHMENTS_PER_TURN
+        if len(self._pending_attachments) >= MAX_ATTACHMENTS_PER_TURN:
+            self._add_tool_indicator(
+                f"⚠ Maximum {MAX_ATTACHMENTS_PER_TURN} attachments per message"
+            )
+            return
+
+        self._pending_attachments.append(att)
+        self._preview_strip.update_previews(self._pending_attachments)
+        logger.info(
+            "Added pending attachment: %s (%d bytes)",
+            att.filename, att.size_bytes,
+        )
+
+    def _on_attachment_removed(self, index: int) -> None:
+        """Remove a pending attachment by index."""
+        if 0 <= index < len(self._pending_attachments):
+            removed = self._pending_attachments.pop(index)
+            self._preview_strip.update_previews(self._pending_attachments)
+            logger.info("Removed pending attachment: %s", removed.filename)
+
+    def _get_attachment_manager(self) -> AttachmentManager | None:
+        """Get the attachment manager from the orchestrator."""
+        return getattr(self._orchestrator, "attachment_manager", None)
+
+    @staticmethod
+    def _qimage_to_attachment(image: QImage, filename: str) -> Attachment | None:
+        """Convert a QImage to an Attachment with PNG bytes."""
+        buf = QByteArray()
+        buffer = QBuffer(buf)
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        if not image.save(buffer, "PNG"):
+            logger.error("Failed to encode pasted image as PNG")
+            return None
+        buffer.close()
+
+        data = bytes(buf.data())
+        return Attachment(
+            filename=filename,
+            media_type="image/png",
+            data=data,
+        )
+
+    # -----------------------------------------------------------------
+    # History loading
+    # -----------------------------------------------------------------
+
+    async def load_history(self) -> None:
+        """Load conversation history and populate the chat display."""
+        await self._ensure_runtime()
+        history = await self._runtime.load_history()
+
+        for turn in history:
+            content = turn["content"]
+            role = turn["role"]
+
+            if isinstance(content, str):
+                # Plain text turn
+                self._add_message_bubble(role, content)
+            elif isinstance(content, list):
+                # Multi-block content (attachments + text)
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    block_type = block.get("type")
+                    if block_type == "image":
+                        self._add_image_from_base64(
+                            block.get("data", ""),
+                            block.get("media_type", "image/png"),
+                            role,
+                        )
+                    elif block_type == "document":
+                        fname = block.get("filename", "document")
+                        self._add_document_indicator(fname, role)
+                    elif block_type == "text":
+                        text = block.get("text", "")
+                        if text:
+                            self._add_message_bubble(role, text)
+
+        if history:
+            logger.info(
+                "Displayed %d history messages for %s",
+                len(history), self._agent_id,
+            )
+            self._scroll_to_bottom()
+
+        self._update_msg_count()
+
+    # -----------------------------------------------------------------
+    # Send message
+    # -----------------------------------------------------------------
+
+    def _on_send_clicked(self) -> None:
+        """Handle the Send button / Enter key."""
+        text = self._input.toPlainText().strip()
+        has_attachments = bool(self._pending_attachments)
+        if (not text and not has_attachments) or self._is_streaming:
+            return
+
+        self._input.clear()
+
+        # Grab pending attachments and clear the strip
+        attachments = list(self._pending_attachments)
+        self._pending_attachments.clear()
+        self._preview_strip.update_previews([])
+
+        asyncio.ensure_future(self._send_message(text, attachments=attachments))
+
+    async def _send_message(
+        self,
+        text: str,
+        attachments: list[Attachment] | None = None,
+    ) -> None:
+        """Send a user message and stream the agent's response."""
+        self._is_streaming = True
+        self._send_btn.setEnabled(False)
+        self._send_btn.setText("…")
+
+        try:
+            await self._ensure_runtime()
+
+            # Show user message (with attachment thumbnails if any)
+            if attachments:
+                for att in attachments:
+                    self._add_attachment_display(att, "user")
+            if text:
+                self._add_message_bubble("user", text)
+
+            # Show thinking indicator
+            self._add_thinking_indicator()
+
+            # Create streaming bubble for the response
+            bubble = self._add_streaming_bubble()
+            first_token = True
+
+            async for chunk in self._runtime.send_message_streaming(
+                text, attachments=attachments
+            ):
+                if first_token:
+                    self._remove_thinking_indicator()
+                    first_token = False
+
+                # The runtime yields "\n" between tool rounds
+                # Just append it — tool indicators are added via callback
+                bubble.append_text(chunk)
+                self._scroll_to_bottom()
+
+            # If we never got a token, remove thinking indicator
+            if first_token:
+                self._remove_thinking_indicator()
+
+            # Auto-TTS: speak the response if enabled
+            full_response = bubble.get_text()
+            if self._tts_enabled and full_response:
+                asyncio.ensure_future(self._speak_response(full_response))
+
+        except Exception as e:
+            self._remove_thinking_indicator()
+            logger.exception("Error streaming response for %s", self._agent_id)
+            self._add_message_bubble(
+                "assistant",
+                f"⚠ Error: {e}",
+            )
+        finally:
+            self._is_streaming = False
+            self._send_btn.setEnabled(True)
+            self._send_btn.setText("Send")
+            self._input.setFocus()
+            self._update_msg_count()
+
+    # -----------------------------------------------------------------
+    # Voice: push-to-talk and TTS
+    # -----------------------------------------------------------------
+
+    def _on_tts_toggled(self, checked: bool) -> None:
+        """Toggle auto-TTS for agent responses."""
+        self._tts_enabled = checked
+        self._tts_btn.setText("🔊 TTS" if checked else "🔇 TTS")
+        if checked:
+            self._tts_btn.setStyleSheet(
+                "background-color: #2563eb; color: white; border-radius: 4px;"
+            )
+        else:
+            self._tts_btn.setStyleSheet("")
+            # Stop any current playback
+            if self._player:
+                self._player.stop()
+        logger.info("TTS %s for %s", "enabled" if checked else "disabled", self._agent_id)
+
+    def set_workspace_checked(self, checked: bool) -> None:
+        """Set workspace button state without emitting the signal."""
+        self._workspace_btn.blockSignals(True)
+        self._workspace_btn.setChecked(checked)
+        self._workspace_btn.blockSignals(False)
+
+    def _on_mic_pressed(self) -> None:
+        """Start recording when mic button is pressed (push-to-talk)."""
+        if self._is_streaming:
+            return
+        self._start_recording()
+
+    def _on_mic_released(self) -> None:
+        """Stop recording and transcribe when mic button is released."""
+        if not self._recorder or not self._recorder.is_recording:
+            return
+        self._stop_recording_and_transcribe()
+
+    def _on_voice_shortcut(self) -> None:
+        """Ctrl+Space toggle: start recording or stop and transcribe."""
+        if self._recorder and self._recorder.is_recording:
+            self._stop_recording_and_transcribe()
+        elif not self._is_streaming:
+            self._start_recording()
+
+    def _start_recording(self) -> None:
+        """Begin microphone capture."""
+        try:
+            from agora.voice.audio import AudioRecorder
+            if self._recorder is None:
+                self._recorder = AudioRecorder(
+                    on_level=self._on_audio_level,
+                )
+            self._recorder.start()
+            self._recording_indicator.start()
+            self._mic_btn.setText("⏹")
+            self._mic_btn.setStyleSheet(
+                "background-color: #ef4444; color: white; border-radius: 4px;"
+            )
+            logger.info("Recording started for %s", self._agent_id)
+        except RuntimeError as e:
+            logger.error("Cannot start recording: %s", e)
+            self._add_tool_indicator(f"⚠ Mic unavailable: {e}")
+
+    def _on_audio_level(self, level: float) -> None:
+        """Callback from AudioRecorder with current RMS level."""
+        self._recording_indicator.set_level(level)
+
+    def _stop_recording_and_transcribe(self) -> None:
+        """Stop recording, then transcribe and send as a message."""
+        wav_bytes = self._recorder.stop()
+        self._recording_indicator.stop()
+        self._mic_btn.setText("🎤")
+        self._mic_btn.setStyleSheet("")
+
+        if not wav_bytes:
+            logger.warning("No audio captured")
+            return
+
+        logger.info("Recording stopped, transcribing %d bytes", len(wav_bytes))
+        asyncio.ensure_future(self._transcribe_and_send(wav_bytes))
+
+    async def _ensure_voice_clients(self) -> None:
+        """Lazily create TTS and STT clients."""
+        if self._stt_client is None:
+            from agora.voice.stt_client import STTClient
+            self._stt_client = STTClient()
+            await self._stt_client.__aenter__()
+
+        if self._tts_client is None:
+            from agora.voice.tts_client import TTSClient
+            self._tts_client = TTSClient()
+            await self._tts_client.__aenter__()
+
+    async def _transcribe_and_send(self, wav_bytes: bytes) -> None:
+        """Transcribe audio and send the text as a chat message."""
+        try:
+            await self._ensure_voice_clients()
+
+            self._add_thinking_indicator()
+            text = await self._stt_client.transcribe(wav_bytes)
+            self._remove_thinking_indicator()
+
+            if not text or not text.strip():
+                logger.warning("Transcription returned empty text")
+                self._add_tool_indicator("🎤 (no speech detected)")
+                return
+
+            logger.info("Transcribed: '%s'", text[:80])
+            # Send as if the user typed it
+            await self._send_message(text)
+
+        except Exception as e:
+            self._remove_thinking_indicator()
+            logger.error("Transcription failed: %s", e)
+            self._add_tool_indicator(f"⚠ Transcription error: {e}")
+
+    async def _speak_response(self, text: str) -> None:
+        """Synthesize and play TTS for an agent response."""
+        if not text.strip():
+            return
+
+        try:
+            await self._ensure_voice_clients()
+
+            # Get voice for this agent (from per-agent config)
+            voice = self._config.voice
+
+            wav_bytes = await self._tts_client.synthesize(text, voice=voice)
+
+            if wav_bytes:
+                from agora.voice.audio import AudioPlayer
+                if self._player is None:
+                    self._player = AudioPlayer()
+                self._player.play_async(wav_bytes)
+
+        except Exception as e:
+            logger.error("TTS playback failed: %s", e)
+
+    # -----------------------------------------------------------------
+    # Cleanup
+    # -----------------------------------------------------------------
+
+    async def release(self) -> None:
+        """Release the runtime, MCP servers, and voice resources."""
+        # Stop any active playback/recording
+        if self._player:
+            self._player.stop()
+        if self._recorder and self._recorder.is_recording:
+            self._recorder.stop()
+            self._recording_indicator.stop()
+
+        # Close voice clients
+        if self._stt_client:
+            await self._stt_client.__aexit__(None, None, None)
+            self._stt_client = None
+        if self._tts_client:
+            await self._tts_client.__aexit__(None, None, None)
+            self._tts_client = None
+
+        # Release agent runtime
+        if self._runtime is not None:
+            await self._orchestrator.release_runtime(self._agent_id)
+            self._runtime = None
+            logger.info("Released runtime for %s", self._agent_id)
