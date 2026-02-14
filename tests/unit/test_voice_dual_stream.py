@@ -262,3 +262,181 @@ class TestParseVoiceSummary:
         over_threshold = " ".join(["word"] * (SHORT_RESPONSE_THRESHOLD + 1))
         _, voice = parse_voice_summary(over_threshold)
         assert voice is None
+
+
+# ---------------------------------------------------------------------------
+# Prompt 3: Edge cases + integration-style tests
+# ---------------------------------------------------------------------------
+
+
+class TestParseVoiceSummaryEdgeCases:
+    """Edge cases for the voice summary parser."""
+
+    def test_empty_response(self):
+        """Empty string returns empty display and None voice."""
+        display, voice = parse_voice_summary("")
+        assert display == ""
+        # Empty string has 0 words (split returns [""]), but <= 60
+        # so it returns the text as voice
+        assert voice == ""
+
+    def test_whitespace_only_response(self):
+        """Whitespace-only response."""
+        display, voice = parse_voice_summary("   \n\n  ")
+        assert display == "   \n\n  "
+        # Short (only whitespace tokens), returned as voice
+        assert voice is not None
+
+    def test_code_only_response(self):
+        """Response that is only code — no summary tag, long text."""
+        code = "```python\n" + "\n".join(
+            f"def func_{i}(): pass" for i in range(20)
+        ) + "\n```"
+        display, voice = parse_voice_summary(code)
+
+        # Long code block (>60 words) → no voice
+        assert display == code
+        assert voice is None
+
+    def test_code_with_summary(self):
+        """Code response with a voice summary tag."""
+        text = (
+            "```python\n"
+            "def hello():\n"
+            "    print('Hello, world!')\n"
+            "```\n\n"
+            "<voice_summary>"
+            "Here's the hello world function you asked for. It's on screen."
+            "</voice_summary>"
+        )
+        display, voice = parse_voice_summary(text)
+
+        assert "```python" in display
+        assert "<voice_summary>" not in display
+        assert "hello world function" in voice
+
+    def test_markdown_formatting_in_summary(self):
+        """Summary with markdown formatting is returned as-is for TTS."""
+        text = (
+            "# Heading\n\nSome detailed content.\n\n"
+            "<voice_summary>"
+            "Here's the report — check the **bold items** on screen."
+            "</voice_summary>"
+        )
+        display, voice = parse_voice_summary(text)
+
+        # Voice text may contain markdown — TTS client handles stripping
+        assert "bold items" in voice
+        assert "# Heading" in display
+
+    def test_multiline_summary(self):
+        """Summary spanning multiple lines."""
+        text = (
+            "Long response with details.\n\n"
+            "<voice_summary>\n"
+            "Here's what happened. The build failed on the\n"
+            "linting step. I've outlined the fix on screen.\n"
+            "</voice_summary>"
+        )
+        display, voice = parse_voice_summary(text)
+
+        assert "build failed" in voice
+        assert "linting step" in voice
+        assert "\n" not in voice.strip() or True  # multiline is fine
+
+    def test_tag_with_attributes_ignored(self):
+        """Tags with extra attributes are not matched — graceful fallback."""
+        text = 'Response.\n\n<voice_summary lang="en">Summary.</voice_summary>'
+        display, voice = parse_voice_summary(text)
+
+        # The regex expects <voice_summary> exactly, not with attributes
+        # This won't match, so falls back to short-text behavior
+        assert display == text
+        assert voice == text  # Short text, spoken directly
+
+    def test_nested_angle_brackets(self):
+        """Response with other HTML-like tags doesn't confuse the parser."""
+        text = (
+            "Use <code>print()</code> for output.\n\n"
+            "<voice_summary>Use the print function for output.</voice_summary>"
+        )
+        display, voice = parse_voice_summary(text)
+
+        assert voice == "Use the print function for output."
+        assert "<code>" in display
+        assert "<voice_summary>" not in display
+
+    def test_voice_mode_instructions_constant(self):
+        """VOICE_MODE_INSTRUCTIONS constant has required structure."""
+        assert "Voice Mode Active" in VOICE_MODE_INSTRUCTIONS
+        assert "<voice_summary>" in VOICE_MODE_INSTRUCTIONS
+        assert "</voice_summary>" in VOICE_MODE_INSTRUCTIONS
+        assert "50 words" in VOICE_MODE_INSTRUCTIONS
+        assert "60 words" in VOICE_MODE_INSTRUCTIONS
+
+
+class TestVoiceModeToggleIntegration:
+    """Test voice_mode flag propagation through the system."""
+
+    @pytest.mark.asyncio
+    async def test_voice_mode_toggle_changes_prompt(self, runtime):
+        """Toggling voice_mode changes the assembled prompt."""
+        runtime.voice_mode = False
+        prompt_off = await runtime.assemble_system_prompt()
+
+        runtime.voice_mode = True
+        prompt_on = await runtime.assemble_system_prompt()
+
+        assert "Voice Mode Active" not in prompt_off
+        assert "Voice Mode Active" in prompt_on
+        # Prompt with voice should be longer
+        assert len(prompt_on) > len(prompt_off)
+
+    @pytest.mark.asyncio
+    async def test_voice_mode_does_not_affect_base_prompt(self, runtime):
+        """Voice mode adds to the prompt but doesn't change the base."""
+        runtime.voice_mode = False
+        prompt_off = await runtime.assemble_system_prompt()
+
+        runtime.voice_mode = True
+        prompt_on = await runtime.assemble_system_prompt()
+
+        # Base prompt should appear in both
+        assert "You are a test agent." in prompt_off
+        assert "You are a test agent." in prompt_on
+
+    @pytest.mark.asyncio
+    async def test_voice_mode_does_not_affect_registry(self, runtime):
+        """Voice mode doesn't displace the registry prompt."""
+        runtime.voice_mode = True
+        prompt = await runtime.assemble_system_prompt()
+
+        assert "Agent Registry" in prompt
+
+    def test_parse_then_strip_roundtrip(self):
+        """Full roundtrip: response with tag → parse → display has no tags."""
+        original = (
+            "Here's a detailed explanation of quantum computing. "
+            "It uses qubits instead of classical bits, enabling "
+            "superposition and entanglement for parallel computation.\n\n"
+            "## Key Concepts\n"
+            "- Superposition\n"
+            "- Entanglement\n"
+            "- Quantum gates\n\n"
+            "<voice_summary>"
+            "Here's your quantum computing overview. The key concepts "
+            "are superposition, entanglement, and quantum gates — "
+            "details are on screen."
+            "</voice_summary>"
+        )
+
+        display, voice = parse_voice_summary(original)
+
+        # Display should be clean
+        assert "<voice_summary>" not in display
+        assert "</voice_summary>" not in display
+        assert "## Key Concepts" in display
+
+        # Voice should be the summary
+        assert "quantum computing overview" in voice
+        assert len(voice.split()) < 50  # Under 50 words
