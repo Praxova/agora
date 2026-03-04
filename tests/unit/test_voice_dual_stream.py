@@ -186,13 +186,15 @@ class TestParseVoiceSummary:
         assert voice == text
 
     def test_parse_voice_summary_no_tag_long(self):
-        """Long response without tag returns full text as display, None as voice."""
+        """Long response without tag returns full text as display, fallback as voice."""
         # Generate a response well over 60 words
-        text = " ".join(["word"] * 100)
+        text = "This is the first sentence. This is the second sentence. " + " ".join(["word"] * 100)
         display, voice = parse_voice_summary(text)
 
         assert display == text
-        assert voice is None
+        # Fallback: first 1-2 sentences extracted for TTS
+        assert voice is not None
+        assert "first sentence" in voice
 
     def test_parse_voice_summary_empty_tag(self):
         """Empty <voice_summary></voice_summary> returns None voice text."""
@@ -253,15 +255,17 @@ class TestParseVoiceSummary:
 
     def test_parse_voice_summary_threshold_boundary(self):
         """Test exact boundary at SHORT_RESPONSE_THRESHOLD."""
-        # Exactly at threshold — should speak
+        # Exactly at threshold — should speak full text
         at_threshold = " ".join(["word"] * SHORT_RESPONSE_THRESHOLD)
         _, voice = parse_voice_summary(at_threshold)
         assert voice == at_threshold
 
-        # One over threshold — should NOT speak
-        over_threshold = " ".join(["word"] * (SHORT_RESPONSE_THRESHOLD + 1))
+        # One over threshold — should get fallback summary, not full text
+        over_threshold = "First sentence here. " + " ".join(["word"] * (SHORT_RESPONSE_THRESHOLD + 1))
         _, voice = parse_voice_summary(over_threshold)
-        assert voice is None
+        assert voice is not None
+        assert voice != over_threshold  # Not the full text
+        assert "First sentence here" in voice  # Fallback extracts first sentence
 
 
 # ---------------------------------------------------------------------------
@@ -294,9 +298,11 @@ class TestParseVoiceSummaryEdgeCases:
         ) + "\n```"
         display, voice = parse_voice_summary(code)
 
-        # Long code block (>60 words) → no voice
+        # Long code block (>60 words) → fallback summary extracted
         assert display == code
-        assert voice is None
+        assert voice is not None
+        # Fallback should be much shorter than the full code
+        assert len(voice.split()) <= 40
 
     def test_code_with_summary(self):
         """Code response with a voice summary tag."""
@@ -373,6 +379,30 @@ class TestParseVoiceSummaryEdgeCases:
         assert "</voice_summary>" in VOICE_MODE_INSTRUCTIONS
         assert "50 words" in VOICE_MODE_INSTRUCTIONS
         assert "60 words" in VOICE_MODE_INSTRUCTIONS
+
+    def test_fallback_summary_extracts_first_sentences(self):
+        """Long response without tag gets first 1-2 sentences as fallback."""
+        text = (
+            "The deployment completed successfully. All services are healthy. "
+            + " ".join(["Additional details and context here."] * 20)
+        )
+        display, voice = parse_voice_summary(text)
+
+        assert display == text
+        assert voice is not None
+        assert "deployment completed successfully" in voice
+        # Fallback should be much shorter than full text
+        assert len(voice.split()) <= 40
+
+    def test_fallback_summary_respects_word_limit(self):
+        """Fallback summary is trimmed to _FALLBACK_MAX_WORDS."""
+        from agora.voice import _FALLBACK_MAX_WORDS
+        # Single very long sentence with no period breaks
+        text = " ".join(["longword"] * 200)
+        _, voice = parse_voice_summary(text)
+
+        assert voice is not None
+        assert len(voice.split()) <= _FALLBACK_MAX_WORDS + 1  # +1 for ellipsis word
 
 
 class TestVoiceModeToggleIntegration:
