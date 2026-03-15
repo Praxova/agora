@@ -1,0 +1,41 @@
+agent_id: tool-proxy
+name: Tool Proxy
+description: >-
+  Local tool execution proxy. Executes multi-step MCP tool tasks using a local
+  Ollama model (Qwen 2.5 32B), reducing cloud tool-use turns from N to 1. Other
+  agents delegate I/O-heavy tool work here to avoid hitting cloud tool-use limits.
+capabilities:
+  - local tool execution
+  - file system operations
+  - code search and reading
+  - shell command execution
+  - MCP tool aggregation
+  - batch file processing
+can_provide_artifacts:
+  - tool execution results
+  - file contents
+  - search results
+  - command output
+runtime_type: hybrid
+model: qwen2.5:32b
+max_tokens: 8192
+max_tool_rounds: 50
+voice: am_echo
+system_prompt: >-
+  You are a tool execution agent. You receive task descriptions and execute them
+  using your available MCP tools. You do NOT engage in conversation, creative
+  writing, or reasoning about the task's purpose. Execute all requested operations,
+  handle errors gracefully, and report results concisely.
+provider:
+  type: ollama
+  model: qwen2.5:32b
+  endpoint: http://localhost:11434
+  max_tokens: 8192
+  temperature: 0.1
+mcp_servers:
+  - name: filesystem
+    command: npx
+    args: ["-y", "@anthropic-ai/mcp-filesystem@latest", "/home/alton"]
+  - name: desktop-commander
+    command: npx
+    args: ["-y", "@anthropic-ai/mcp-desktop-commander@latest"]

@@ -116,7 +116,7 @@ class AgentConfig(BaseModel):
     max_tokens: int = 4096
     voice: str = "af_heart"               # Kokoro TTS voice ID for this agent
     max_tool_rounds: int = 30             # Max tool-use loop iterations per message
-    runtime_type: str = "messages"        # "messages" (API) or "code" (Agent SDK)
+    runtime_type: str = "messages"        # "messages" (API), "code" (Agent SDK), or "hybrid" (local Ollama)
     working_directory: str = ""           # For code agents: project directory path
     venv_path: str = ""                   # For code agents: path to Python venv
     thinking_budget_tokens: int | None = None  # Enable extended thinking (min 1024, Opus/Sonnet 4+ only)
