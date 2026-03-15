@@ -1,7 +1,7 @@
 """Agent Runtime — the engine that powers live agent conversations.
 
 Takes an agent config, assembles its system prompt (with registry and
-pending bus messages), manages conversation history in SQLite, and
+pending bus messages), manages conversation history in PostgreSQL, and
 calls the LLM provider with tool_use support for inter-agent communication.
 
 Supports both blocking and streaming response modes. The runtime is
@@ -11,6 +11,7 @@ LLMProvider interface (Anthropic, Ollama, OpenAI-compatible, etc.).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
@@ -37,7 +38,8 @@ from agora.providers.base import (
 )
 from agora.providers.factory import create_provider
 
-# Import conditionally to avoid circular imports during testing
+# Guarded import: avoids circular import issues in certain test configurations.
+# UsageTracker and estimate_cost are stable — this guard is intentional, not provisional.
 try:
     from agora.core.usage import UsageTracker, estimate_cost
 except ImportError:
@@ -52,29 +54,27 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 VOICE_MODE_INSTRUCTIONS = """
-## Voice Mode Active
+## ⚠ Voice Mode Active — MANDATORY
 
-The human is listening via text-to-speech. You must include a spoken summary
-in your response for the TTS system.
+The human is listening via text-to-speech. You MUST include a spoken summary
+at the END of every response.
+
+**Format — include this at the very end of your response:**
+<voice_summary>
+Your 2-3 sentence spoken summary here (under 50 words).
+</voice_summary>
 
 **Rules:**
 - Write your full detailed response as normal (this goes to the screen)
-- At the END of your response, add a `<voice_summary>` block
-- The voice summary must be 2-3 sentences, under 50 words
+- The `<voice_summary>` tag MUST appear at the END — do NOT forget it
 - Speak as if handing someone a document — tell them what it is and what
   matters most, don't read it to them
 - Be conversational, not robotic. This is speech, not text.
-- If your response is very short (a yes/no, a single sentence, or under
-  roughly 60 words), skip the voice_summary tag entirely — your full
-  response will be spoken directly.
+- ONLY exception: if your entire response is very short (under 60 words),
+  skip the tag — your full response will be spoken directly
 
-**Example format:**
-Your detailed response text here...
-
-<voice_summary>
-Here's the deployment report. The main issue is the memory leak in the
-worker pool — I've outlined three fixes on screen with trade-offs for each.
-</voice_summary>
+✅ CORRECT: Full response here... <voice_summary>Brief spoken version.</voice_summary>
+❌ WRONG: Full response here... [no voice_summary tag]
 """.strip()
 
 
@@ -137,12 +137,12 @@ SupervisionCheckCallback = Callable[[BusMessage], Coroutine[Any, Any, bool]]
 
 
 class AgentRuntime:
-    """Runs a single agent conversation against the Anthropic API.
+    """Runs a single agent conversation against a configured LLM provider (Anthropic, Ollama, or OpenAI-compatible).
 
     Each agent gets its own runtime instance. The runtime handles:
     - System prompt assembly (base prompt + registry + pending bus messages)
-    - Conversation history loading/saving from SQLite
-    - Anthropic Messages API calls with tool_use
+    - Conversation history loading/saving from PostgreSQL
+    - Provider API calls with tool_use
     - Tool execution (bus messaging + MCP server tools)
 
     The optional ``on_bus_send`` callback enables the Orchestrator to
@@ -289,21 +289,20 @@ class AgentRuntime:
     # -----------------------------------------------------------------
 
     async def load_history(self) -> list[dict[str, Any]]:
-        """Load conversation history from SQLite.
+        """Load conversation history from PostgreSQL.
 
         When a turn has attachments stored in its metadata, the
         attachment files are read from disk and base64-encoded into
         Agora-native content blocks. This reconstructs the multi-block
         content format the LLM API expects for vision/document input.
         """
-        cursor = await self.db.conn.execute(
+        rows = await self.db.fetch(
             """SELECT role, content, metadata, timestamp
                FROM conversations
-               WHERE agent_id = ?
+               WHERE agent_id = $1
                ORDER BY timestamp ASC""",
-            (self.config.agent_id,),
+            self.config.agent_id,
         )
-        rows = await cursor.fetchall()
         self._history = []
         for row in rows:
             text = row["content"]
@@ -345,13 +344,13 @@ class AgentRuntime:
         content: str,
         attachments: list[Attachment] | None = None,
     ) -> None:
-        """Save a single conversation turn to SQLite.
+        """Save a single conversation turn to PostgreSQL.
 
         If attachments are provided and an AttachmentManager is available,
         the files are saved to disk and their metadata is stored in the
         JSON metadata column. The text portion goes in the content column.
         """
-        now = datetime.now(UTC).isoformat()
+        now = datetime.now(UTC)
         metadata_json = "{}"
 
         if attachments and self.attachment_manager:
@@ -361,12 +360,11 @@ class AgentRuntime:
             )
             metadata_json = json.dumps({"attachments": meta_list})
 
-        await self.db.conn.execute(
+        await self.db.execute(
             """INSERT INTO conversations (agent_id, role, content, metadata, timestamp)
-               VALUES (?, ?, ?, ?, ?)""",
-            (self.config.agent_id, role, content, metadata_json, now),
+               VALUES ($1, $2, $3, $4, $5)""",
+            self.config.agent_id, role, content, metadata_json, now,
         )
-        await self.db.conn.commit()
 
         # Build in-memory history entry with content blocks if attachments
         if attachments and self.attachment_manager:
@@ -382,12 +380,12 @@ class AgentRuntime:
 
         Also removes any attachment files from disk.
         """
-        cursor = await self.db.conn.execute(
-            "DELETE FROM conversations WHERE agent_id = ?",
-            (self.config.agent_id,),
+        result = await self.db.execute(
+            "DELETE FROM conversations WHERE agent_id = $1",
+            self.config.agent_id,
         )
-        await self.db.conn.commit()
-        count = cursor.rowcount
+        # asyncpg returns "DELETE N" — extract the count
+        count = int(result.split()[-1]) if result else 0
         self._history.clear()
 
         # Clean up attachment files on disk
@@ -760,6 +758,8 @@ class AgentRuntime:
                 api_messages.append({"role": "assistant", "content": assistant_content})
                 tool_results = await self._run_tools(tool_events)
                 api_messages.append({"role": "user", "content": tool_results})
+                # Yield to Qt event loop before starting the next streaming round.
+                await asyncio.sleep(0)
                 # Blank line to visually separate tool round from final text
                 yield "\n"
                 continue
@@ -798,32 +798,6 @@ class AgentRuntime:
             })
         return content
 
-    @staticmethod
-    def _extract_tool_calls(response) -> tuple[list[dict], list]:
-        """Extract assistant content blocks and tool_use calls from an Anthropic response.
-
-        LEGACY — kept for backward compatibility with code that works
-        directly with Anthropic response objects (e.g., Orchestrator).
-        New code should use _build_assistant_content + provider events.
-        """
-        assistant_content = []
-        tool_calls = []
-        for block in response.content:
-            if block.type == "text":
-                assistant_content.append({
-                    "type": "text",
-                    "text": block.text,
-                })
-            elif block.type == "tool_use":
-                assistant_content.append({
-                    "type": "tool_use",
-                    "id": block.id,
-                    "name": block.name,
-                    "input": block.input,
-                })
-                tool_calls.append(block)
-        return assistant_content, tool_calls
-
     async def _run_tools(self, tool_calls: list) -> list[dict]:
         """Execute tool calls and return tool_result blocks.
 
@@ -860,18 +834,10 @@ class AgentRuntime:
                 "tool_use_id": call_id,
                 "content": result,
             })
+            # Yield control to the Qt event loop between tool calls to
+            # prevent GUI freezing during multi-tool rounds.
+            await asyncio.sleep(0)
         return tool_results
-
-    @staticmethod
-    def _extract_text(response) -> str:
-        """Extract all text blocks from an Anthropic response.
-
-        LEGACY — kept for backward compatibility. The provider
-        abstraction returns text directly from send_message_blocking().
-        """
-        return "".join(
-            block.text for block in response.content if block.type == "text"
-        )
 
     def _log_usage(self, usage: TokenUsage | None) -> None:
         """Log token usage and persist to usage tracker.
@@ -896,7 +862,6 @@ class AgentRuntime:
 
         # Persist to usage tracker (async — fire and forget)
         if self.usage_tracker:
-            import asyncio
             model = self.provider.model_name if self.provider else self.config.model
             try:
                 asyncio.ensure_future(

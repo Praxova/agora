@@ -190,6 +190,15 @@ class AnthropicProvider(LLMProvider):
         if api_tools:
             kwargs["tools"] = api_tools
 
+        # Extended thinking — when enabled, temperature must NOT be set
+        # (Anthropic requires betas header + thinking block; min budget 1024 tokens)
+        thinking_budget = self.config.extra.get("thinking_budget_tokens")
+        if thinking_budget:
+            kwargs["thinking"] = {"type": "enabled", "budget_tokens": thinking_budget}
+            kwargs["betas"] = ["interleaved-thinking-2025-05-14"]
+        else:
+            kwargs["temperature"] = self.config.temperature
+
         # Use Anthropic's streaming API
         with self.client.messages.stream(**kwargs) as stream:
             # Stream text tokens
@@ -260,6 +269,14 @@ class AnthropicProvider(LLMProvider):
         }
         if api_tools:
             kwargs["tools"] = api_tools
+
+        # Extended thinking — when enabled, temperature must NOT be set
+        thinking_budget = self.config.extra.get("thinking_budget_tokens")
+        if thinking_budget:
+            kwargs["thinking"] = {"type": "enabled", "budget_tokens": thinking_budget}
+            kwargs["betas"] = ["interleaved-thinking-2025-05-14"]
+        else:
+            kwargs["temperature"] = self.config.temperature
 
         response = self.client.messages.create(**kwargs)
 

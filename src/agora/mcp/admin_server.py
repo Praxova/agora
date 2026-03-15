@@ -1527,13 +1527,12 @@ async def agora_send_bus_message(
         })
 
     message_id = str(uuid.uuid4())
-    now = datetime.now(UTC)
 
     await _execute(
         """INSERT INTO bus_messages
            (message_id, message_type, source_agent, target_agent,
             subject, content, correlation_id, metadata, status, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)""",
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())""",
         (
             message_id,
             message_type,
@@ -1544,7 +1543,6 @@ async def agora_send_bus_message(
             correlation_id,
             json.dumps(metadata or {}),
             "queued",
-            now,
         ),
     )
 
@@ -1625,7 +1623,7 @@ async def agora_broadcast(
             """INSERT INTO bus_messages
                (message_id, message_type, source_agent, target_agent,
                 subject, content, correlation_id, metadata, status, created_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)""",
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())""",
             (
                 mid,
                 message_type,
@@ -1636,7 +1634,6 @@ async def agora_broadcast(
                 None,
                 json.dumps({"broadcast": True, "project_id": project_id}),
                 "queued",
-                now,
             ),
         )
 

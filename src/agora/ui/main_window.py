@@ -10,9 +10,10 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
+from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QFont, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QFont, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -42,13 +43,14 @@ from agora.core.project_manager import ProjectManager
 from agora.core.registry import AgentRegistry
 from agora.core.workspace import WorkspaceManager
 from agora.ui.widgets.agent_directory import AgentDirectoryDialog, ProjectDialog
+from agora.ui.widgets.agent_wizard import AddAgentWizard, DeleteAgentDialog
 from agora.ui.widgets.approval_panel import ApprovalPanel
 from agora.ui.widgets.broadcast_composer import BroadcastComposer
 from agora.ui.widgets.bus_viewer import BusViewer
 from agora.ui.widgets.chat_widget import ChatWidget
 from agora.ui.widgets.mcp_dashboard import MCPDashboard
 from agora.ui.widgets.mcp_registry_panel import MCPRegistryPanel
-from agora.ui.widgets.agent_wizard import AddAgentWizard, DeleteAgentDialog
+from agora.ui.widgets.pm_dashboard_widget import PMDashboardWidget
 from agora.ui.widgets.usage_panel import UsagePanel, UsageStatusWidget
 from agora.ui.widgets.workspace_panel import WorkspacePanel
 
@@ -89,6 +91,7 @@ class MainWindow(QMainWindow):
         self._approval_panel: ApprovalPanel | None = None
         self._usage_panel: UsagePanel | None = None
         self._usage_status: UsageStatusWidget | None = None
+        self._pm_dashboard: PMDashboardWidget | None = None
         self._config_manager: ConfigManager | None = None
 
         # Provider health state (V2)
@@ -101,6 +104,11 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Agora")
         self.setMinimumSize(900, 600)
         self.resize(1200, 800)
+
+        # -- Application icon ---------------------------------------------
+        _icon_path = Path(__file__).parent / "assets" / "agora-icon.png"
+        if _icon_path.exists():
+            self.setWindowIcon(QIcon(str(_icon_path)))
 
         # -- Build UI -----------------------------------------------------
         self._build_toolbar()
@@ -172,6 +180,12 @@ class MainWindow(QMainWindow):
         usage_action.triggered.connect(self._toggle_usage_panel)
         toolbar.addAction(usage_action)
 
+        # PM Dashboard
+        pm_action = QAction("📊 PM", self)
+        pm_action.setToolTip("Project management dashboard — Gantt & Mind Map (Ctrl+G)")
+        pm_action.triggered.connect(self._toggle_pm_dashboard)
+        toolbar.addAction(pm_action)
+
         toolbar.addSeparator()
 
         # Agent Directory
@@ -231,7 +245,7 @@ class MainWindow(QMainWindow):
 
         # -- Sidebar: agent list ------------------------------------------
         self._agent_list = QListWidget()
-        self._agent_list.setFixedWidth(220)
+        self._agent_list.setMinimumWidth(160)
         self._agent_list.setFont(QFont("Sans", 11))
         self._agent_list.currentItemChanged.connect(self._on_agent_selected)
 
@@ -317,6 +331,7 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(1, 1)  # content: stretches
 
         self.setCentralWidget(splitter)
+        splitter.setSizes([220, 980])  # sensible default, user can drag to resize
 
     def _build_status_bar(self) -> None:
         """Build the status bar at the bottom."""
@@ -380,7 +395,6 @@ class MainWindow(QMainWindow):
 
             # Initialize usage tracking status bar widget
             if self._orchestrator.usage_tracker:
-                await self._orchestrator.usage_tracker.ensure_table()
                 self._usage_status = UsageStatusWidget(
                     self._orchestrator.usage_tracker
                 )
@@ -474,6 +488,13 @@ class MainWindow(QMainWindow):
             results: dict[str, bool] = {}
 
             def _check_one(agent_id: str, cfg: AgentConfig) -> tuple[str, bool]:
+                # CRITICAL: PySide6/QtAsyncio installs a custom global event-loop
+                # policy that tries to interact with Qt even in background threads.
+                # We must override it with the standard SelectorEventLoop policy
+                # before creating any new event loop here, otherwise Qt emits
+                # "QApplication::exec: Must be called from the main thread" warnings
+                # and the loop may behave incorrectly.
+                asyncio.set_event_loop_policy(asyncio.DefaultEventLoopPolicy())
                 loop = asyncio.new_event_loop()
                 try:
                     from agora.providers.factory import create_provider
@@ -730,6 +751,11 @@ class MainWindow(QMainWindow):
             self._toggle_usage_panel
         )
 
+        # Ctrl+G — toggle PM dashboard
+        QShortcut(QKeySequence("Ctrl+G"), self).activated.connect(
+            self._toggle_pm_dashboard
+        )
+
         # Ctrl+W — toggle workspace panel
         QShortcut(QKeySequence("Ctrl+W"), self).activated.connect(
             self._toggle_workspace_panel
@@ -935,6 +961,25 @@ class MainWindow(QMainWindow):
         asyncio.ensure_future(self._usage_panel.refresh())
         self._content_stack.setCurrentWidget(self._usage_panel)
         self._status_bar.showMessage("API Usage Dashboard", 3000)
+
+    def _toggle_pm_dashboard(self) -> None:
+        """Show or hide the PM Gantt/Mind Map dashboard."""
+        if self._pm_dashboard is not None:
+            if self._content_stack.currentWidget() == self._pm_dashboard:
+                self._return_to_active_agent()
+                return
+
+        if self._pm_dashboard is None:
+            from agora.pm.manager import PMManager
+            pm_manager = PMManager(self._db)
+            self._pm_dashboard = PMDashboardWidget(
+                pm_manager=pm_manager,
+                project_id="agora-dev",
+            )
+            self._content_stack.addWidget(self._pm_dashboard)
+
+        self._content_stack.setCurrentWidget(self._pm_dashboard)
+        self._status_bar.showMessage("PM Dashboard", 3000)
 
     def _open_broadcast_composer(self) -> None:
         """Open the broadcast message composer dialog."""
