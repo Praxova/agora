@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from agora.core.bus import MessageBus
-from agora.core.database import Database
 from agora.core.models import AgentConfig, MessageType
 from agora.core.registry import AgentRegistry
 from agora.core.runtime import AgentRuntime
@@ -139,19 +138,13 @@ class MockProvider(LLMProvider):
         return self.streaming_support
 
 
-@pytest.fixture
-async def mock_db():
-    """Create an in-memory database for testing."""
-    db = Database(":memory:")
-    await db.connect()
-    yield db
-    await db.close()
+# db fixture inherited from conftest.py
 
 
 @pytest.fixture
-async def mock_registry(mock_db):
+async def mock_registry(db):
     """Create a mock agent registry."""
-    registry = AgentRegistry(mock_db)
+    registry = AgentRegistry(db)
     # Add a test agent
     agent_config = AgentConfig(
         agent_id="test-agent",
@@ -165,9 +158,9 @@ async def mock_registry(mock_db):
 
 
 @pytest.fixture
-async def mock_bus(mock_db):
+async def mock_bus(db):
     """Create a mock message bus."""
-    bus = MessageBus(mock_db)
+    bus = MessageBus(db)
     return bus
 
 
@@ -260,7 +253,7 @@ class TestAgentRuntimeWithMockProvider:
     """Test AgentRuntime with MockProvider."""
 
     async def test_agent_with_mock_provider_sends_message(
-        self, mock_db, mock_registry, mock_bus
+        self, db, mock_registry, mock_bus
     ):
         """Test creating AgentRuntime with MockProvider and sending a message."""
         agent_config = mock_registry.get("test-agent")
@@ -269,7 +262,7 @@ class TestAgentRuntimeWithMockProvider:
 
         runtime = AgentRuntime(
             agent_config=agent_config,
-            db=mock_db,
+            db=db,
             registry=mock_registry,
             bus=mock_bus,
             provider=provider,
@@ -288,7 +281,7 @@ class TestAgentRuntimeWithMockProvider:
         assert history[1]["role"] == "assistant"
 
     async def test_agent_with_mock_provider_handles_tool_calls(
-        self, mock_db, mock_registry, mock_bus
+        self, db, mock_registry, mock_bus
     ):
         """Test tool-use loop with MockProvider."""
         agent_config = mock_registry.get("test-agent")
@@ -323,7 +316,7 @@ class TestAgentRuntimeWithMockProvider:
 
         runtime = AgentRuntime(
             agent_config=agent_config,
-            db=mock_db,
+            db=db,
             registry=mock_registry,
             bus=mock_bus,
             provider=provider,
@@ -338,7 +331,7 @@ class TestAgentRuntimeWithMockProvider:
         assert tool_calls[0][0] == "send_bus_message"
 
     async def test_agent_with_mock_provider_sends_bus_message(
-        self, mock_db, mock_registry, mock_bus
+        self, db, mock_registry, mock_bus
     ):
         """Test bus message publishing with MockProvider."""
         agent_config = mock_registry.get("test-agent")
@@ -383,7 +376,7 @@ class TestAgentRuntimeWithMockProvider:
 
         runtime = AgentRuntime(
             agent_config=agent_config,
-            db=mock_db,
+            db=db,
             registry=mock_registry,
             bus=mock_bus,
             provider=provider,
@@ -398,7 +391,7 @@ class TestAgentRuntimeWithMockProvider:
         assert bus_sends[0].subject == "Test Query"
 
     async def test_provider_that_doesnt_support_tools(
-        self, mock_db, mock_registry, mock_bus
+        self, db, mock_registry, mock_bus
     ):
         """Test Runtime with a provider that doesn't support tools."""
         agent_config = mock_registry.get("test-agent")
@@ -411,7 +404,7 @@ class TestAgentRuntimeWithMockProvider:
 
         runtime = AgentRuntime(
             agent_config=agent_config,
-            db=mock_db,
+            db=db,
             registry=mock_registry,
             bus=mock_bus,
             provider=provider,
@@ -423,7 +416,7 @@ class TestAgentRuntimeWithMockProvider:
         assert provider.supports_tools() is False
 
     async def test_provider_health_check_integration(
-        self, mock_db, mock_registry, mock_bus
+        self, db, mock_registry, mock_bus
     ):
         """Test provider health check integration."""
         agent_config = mock_registry.get("test-agent")
@@ -446,7 +439,7 @@ class TestMixedProviderCommunication:
     """Test communication between agents with different providers."""
 
     async def test_mixed_provider_bus_communication(
-        self, mock_db, mock_registry, mock_bus
+        self, db, mock_registry, mock_bus
     ):
         """Test bus communication between agents with different providers."""
         # Agent A with MockProvider
@@ -493,7 +486,7 @@ class TestMixedProviderCommunication:
 
         runtime_a = AgentRuntime(
             agent_config=agent_a_config,
-            db=mock_db,
+            db=db,
             registry=mock_registry,
             bus=mock_bus,
             provider=provider_a,
@@ -508,7 +501,7 @@ class TestMixedProviderCommunication:
 
         runtime_b = AgentRuntime(
             agent_config=agent_b_config,
-            db=mock_db,
+            db=db,
             registry=mock_registry,
             bus=mock_bus,
             provider=provider_b,

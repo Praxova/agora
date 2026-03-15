@@ -119,6 +119,7 @@ class AgentConfig(BaseModel):
     runtime_type: str = "messages"        # "messages" (API) or "code" (Agent SDK)
     working_directory: str = ""           # For code agents: project directory path
     venv_path: str = ""                   # For code agents: path to Python venv
+    thinking_budget_tokens: int | None = None  # Enable extended thinking (min 1024, Opus/Sonnet 4+ only)
     mcp_servers: list[MCPServerConfig] = Field(default_factory=list)
     provider: ProviderConfigModel | None = None  # V2 provider config (optional for backward compat)
 
@@ -178,7 +179,7 @@ class AgentConfig(BaseModel):
                 api_key_env=self.provider.api_key_env,
                 max_tokens=self.provider.max_tokens,
                 temperature=self.provider.temperature,
-                extra=self.provider.extra,
+                extra={**self.provider.extra, "thinking_budget_tokens": self.thinking_budget_tokens},
             )
         else:
             # Legacy config — fall back to Anthropic with model/max_tokens fields
@@ -186,7 +187,8 @@ class AgentConfig(BaseModel):
                 provider_type="anthropic",
                 model=self.model,
                 max_tokens=self.max_tokens,
-                temperature=0.7,  # Default temperature for legacy configs
+                temperature=0.7,
+                extra={"thinking_budget_tokens": self.thinking_budget_tokens},
             )
 
 

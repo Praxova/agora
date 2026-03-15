@@ -3,10 +3,14 @@
 This file provides reusable test fixtures for database, registry,
 bus, and provider instances. All integration tests should use these
 fixtures to ensure consistent test setup.
+
+Requires a running PostgreSQL instance. Set AGORA_TEST_DATABASE_URL
+environment variable or use the default: postgresql://agora:agora_dev@localhost:5432/agora_test
 """
 
 from __future__ import annotations
 
+import os
 from typing import Any, AsyncIterator
 
 import pytest
@@ -23,6 +27,12 @@ from agora.providers.base import (
     StreamEventType,
     TokenUsage,
     ToolDefinition,
+)
+
+# Test database URL — uses a separate 'agora_test' database
+TEST_DATABASE_URL = os.environ.get(
+    "AGORA_TEST_DATABASE_URL",
+    "postgresql://agora:agora_dev@localhost:5433/agora_test",
 )
 
 
@@ -148,14 +158,26 @@ class MockProvider(LLMProvider):
 
 @pytest.fixture
 async def db():
-    """Create an in-memory test database.
+    """Create a test database with fresh schema.
 
-    The database is automatically connected and closed around
-    each test. Schema is created on connect.
+    Connects to the PostgreSQL test database, creates all tables,
+    and drops them after each test for clean isolation.
+
+    Requires a running PostgreSQL instance. The test database
+    ('agora_test') must be created manually once:
+        docker exec agora-postgres createdb -U agora agora_test
     """
-    database = Database(":memory:")
-    await database.connect()
+    database = Database(TEST_DATABASE_URL)
+    try:
+        await database.connect()
+    except Exception as exc:
+        pytest.skip(f"PostgreSQL not available: {exc}")
     yield database
+    # Clean up: drop all tables so next test starts fresh
+    try:
+        await database.cleanup_test()
+    except Exception:
+        pass
     await database.close()
 
 

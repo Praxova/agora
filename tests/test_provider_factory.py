@@ -228,7 +228,7 @@ class TestAgentConfigProviderIntegration:
 
         provider_config = agent.get_provider_config()
 
-        assert provider_config.extra == {"custom_field": "custom_value"}
+        assert provider_config.extra["custom_field"] == "custom_value"
 
 
 class TestAgentConfigYAMLParsing:

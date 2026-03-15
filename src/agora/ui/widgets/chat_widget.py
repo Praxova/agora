@@ -72,6 +72,13 @@ _THINKING_STYLE = (
     "padding: 4px 14px; margin: 2px 0px;"
 )
 
+_SYSTEM_MSG_STYLE = (
+    "background-color: #1e3a5f; color: #93c5fd; "
+    "border-radius: 8px; padding: 8px 14px; "
+    "border-left: 3px solid #3b82f6; "
+    "margin: 4px 0px; font-size: 10pt;"
+)
+
 
 # ---------------------------------------------------------------------------
 # Message bubble widget
@@ -408,7 +415,7 @@ class ChatWidget(QWidget):
         self._messages_layout = QVBoxLayout(self._messages_container)
         self._messages_layout.setContentsMargins(12, 12, 12, 12)
         self._messages_layout.setSpacing(8)
-        self._messages_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._messages_layout.addStretch(1)  # prevents growing whitespace (Session 9 fix)
 
         self._scroll_area.setWidget(self._messages_container)
         layout.addWidget(self._scroll_area, 1)
@@ -439,7 +446,7 @@ class ChatWidget(QWidget):
         self._attach_btn.setFixedWidth(36)
         self._attach_btn.setFixedHeight(36)
         self._attach_btn.setFont(QFont("Sans", 14))
-        self._attach_btn.setToolTip("Attach files (images, PDFs)")
+        self._attach_btn.setToolTip("Attach files (images, documents, text files)")
         self._attach_btn.clicked.connect(self._on_attach_clicked)
         input_layout.addWidget(self._attach_btn)
 
@@ -481,6 +488,21 @@ class ChatWidget(QWidget):
         self._messages_layout.addWidget(bubble)
         self._scroll_to_bottom()
         return bubble
+
+    def append_system_message(self, text: str) -> None:
+        """Add a system notification message to the chat area.
+
+        Used for bus delivery receipts, status notifications, and other
+        non-conversational messages. Styled distinctly from user/assistant
+        bubbles so the user can tell it's platform info, not agent output.
+        """
+        label = QLabel(text)
+        label.setWordWrap(True)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setStyleSheet(_SYSTEM_MSG_STYLE)
+        label.setFont(QFont("Sans", 10))
+        self._messages_layout.addWidget(label)
+        self._scroll_to_bottom()
 
     def _add_streaming_bubble(self) -> _MessageBubble:
         """Add an empty assistant bubble for streaming into."""
@@ -734,6 +756,9 @@ class ChatWidget(QWidget):
         logger.info("Creating runtime for %s (first message)", self._agent_id)
         self._runtime = await self._orchestrator.get_runtime(self._agent_id)
 
+        # Sync voice mode state to the runtime
+        self._runtime.voice_mode = self._tts_enabled
+
         # Wire up tool-call callback so we show tool activity inline
         self._runtime.on_tool_call = self._on_tool_call
 
@@ -763,7 +788,13 @@ class ChatWidget(QWidget):
 
     def _on_attach_clicked(self) -> None:
         """Open file dialog to select attachments."""
-        file_filter = "Supported Files (*.png *.jpg *.jpeg *.gif *.webp *.pdf)"
+        file_filter = (
+            "Supported Files (*.png *.jpg *.jpeg *.gif *.webp *.pdf "
+            "*.txt *.md *.py *.yaml *.yml *.json *.csv);;"
+            "Images (*.png *.jpg *.jpeg *.gif *.webp);;"
+            "Documents (*.pdf *.txt *.md *.py *.yaml *.yml *.json *.csv);;"
+            "All Files (*)"
+        )
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Attach Files", "", file_filter,
         )
@@ -943,7 +974,7 @@ class ChatWidget(QWidget):
                 # The runtime yields "\n" between tool rounds
                 # Just append it — tool indicators are added via callback
                 bubble.append_text(chunk)
-                self._scroll_to_bottom()
+                # rangeChanged signal handles auto-scroll — no explicit call needed
 
             # If we never got a token, remove thinking indicator
             if first_token:
@@ -952,7 +983,14 @@ class ChatWidget(QWidget):
             # Auto-TTS: speak the response if enabled
             full_response = bubble.get_text()
             if self._tts_enabled and full_response:
-                asyncio.ensure_future(self._speak_response(full_response))
+                from agora.voice import parse_voice_summary
+                display_text, voice_text = parse_voice_summary(full_response)
+                # Update the bubble to show cleaned text (tags stripped)
+                if display_text != full_response:
+                    bubble.set_text(display_text)
+                # Speak the summary (or short response)
+                if voice_text:
+                    asyncio.ensure_future(self._speak_response(voice_text))
 
         except Exception as e:
             self._remove_thinking_indicator()
@@ -975,6 +1013,8 @@ class ChatWidget(QWidget):
     def _on_tts_toggled(self, checked: bool) -> None:
         """Toggle auto-TTS for agent responses."""
         self._tts_enabled = checked
+        if self._runtime:
+            self._runtime.voice_mode = checked
         self._tts_btn.setText("🔊 TTS" if checked else "🔇 TTS")
         if checked:
             self._tts_btn.setStyleSheet(
