@@ -1,0 +1,19 @@
+# Hybrid Bridge Configuration
+# Controls the local tool execution agent
+
+model: "qwen2.5:32b"
+endpoint: "http://localhost:11434"
+max_tokens: 8192
+temperature: 0.1
+token_budget: 2000
+task_timeout: 300  # seconds
+
+# MCP servers available to the local agent
+# These are the same servers cloud agents currently use individually
+mcp_servers:
+  - name: filesystem
+    command: npx
+    args: ["-y", "@anthropic-ai/mcp-filesystem@latest", "/home/alton"]
+  - name: desktop-commander
+    command: npx
+    args: ["-y", "@anthropic-ai/mcp-desktop-commander@latest"]

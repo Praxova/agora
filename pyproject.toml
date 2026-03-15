@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agora"
+version = "0.1.0"
+description = "Linux-native multi-agent orchestration platform for Claude"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+authors = [
+    {name = "Alton", email = "alton@praxova.com"},
+]
+
+dependencies = [
+    "anthropic>=0.43.0",
+    "click>=8.1",
+    "rich>=13.0",
+    "pydantic>=2.5",
+    # aiosqlite removed — SQLite→PostgreSQL migration complete (2025-03)
+    "asyncpg>=0.30.0",
+    "pyyaml>=6.0",
+    "mcp>=1.0",
+    "PySide6>=6.6",
+    "httpx>=0.25.0",
+    "sounddevice>=0.4.6",
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=5.0",
+    "ruff>=0.5",
+    "mypy>=1.10",
+]
+
+[project.scripts]
+agora = "agora.cli.main:cli"
+agora-admin-mcp = "agora.mcp.admin_server:main"
+agora-pm-mcp = "agora.pm.mcp_server:main"
+agora-hybrid-bridge = "agora.hybrid.bridge:main"
+
+[project.gui-scripts]
+agora-gui = "agora.ui.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-p no:launch_testing -p no:launch_testing_ros -p no:ament_copyright -p no:ament_flake8 -p no:ament_lint -p no:ament_pep257 -p no:ament_xmllint"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W", "UP"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = true
+warn_unused_configs = true
