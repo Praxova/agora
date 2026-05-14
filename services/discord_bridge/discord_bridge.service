@@ -1,0 +1,20 @@
+[Unit]
+Description=Agora Discord Bridge Service
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=alton
+WorkingDirectory=/home/alton/projects/agora
+EnvironmentFile=/home/alton/projects/agora/services/discord_bridge/.env
+ExecStart=/home/alton/projects/agora/.venv/bin/python -m services.discord_bridge.bridge_service
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=discord-bridge
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target
