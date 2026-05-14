@@ -1,0 +1,85 @@
+# Example configuration for the DigestAdapter (Phase 6, Prompt 5).
+# Copy to digest.yaml and edit; the loader reads every *.yaml file in
+# this directory and ignores anything that isn't .yaml / .yml.
+#
+# The DigestAdapter is an OUTPUT-only pull-mode adapter — the
+# scheduler fires a schedule event with `intended_agent: adapter:digest`
+# at the cadence configured in `config/notifications.yaml:digest_schedule`
+# (default `30 7 * * *`) and the dispatcher invokes
+# DigestAdapter.poll() instead of producing a bus message. The adapter
+# reads notification_log (urgency='digest'), formats the Section 8.5
+# digest body, sends one email via microsoft-mcp's `send_email` tool,
+# and bulk-acknowledges the rows it included.
+
+adapter_type: digest
+
+# Operator-level toggle. Set to true to activate at startup, false to
+# keep this file on disk but not instantiate the adapter.
+enabled: false
+
+# Logical instance name. Only one digest instance per deployment
+# makes sense, but the field is required by the loader so set it to
+# something stable.
+source_instance: "digest-01"
+
+# Per-instance feature flag env var. The digest adapter reuses the
+# notifications-subsystem flag directly — there is no separate
+# AGORA_ENABLE_DIGEST flag because the digest is the notification
+# subsystem's delivery arm.
+feature_flag_env: "AGORA_ENABLE_NOTIFICATIONS"
+
+settings:
+  # MSAL account id from microsoft-mcp's `list_accounts` tool. The
+  # digest email is sent FROM this account to
+  # `config/notifications.yaml:teams_user`.
+  account_id: "<MSAL-ACCOUNT-ID>"
+
+  # microsoft-mcp server spec. The adapter's internal mcp_tool_caller
+  # is bound to this MCPManager instance at startup.
+  mcp_server:
+    name: microsoft-email
+    command: uv
+    args:
+      - --directory
+      - /home/alton/projects/microsoft-mcp
+      - run
+      - microsoft-mcp
+    env:
+      MICROSOFT_MCP_CLIENT_ID: ${MICROSOFT_MCP_CLIENT_ID}
+      MICROSOFT_MCP_TENANT_ID: ${MICROSOFT_MCP_TENANT_ID}
+
+# ---------------------------------------------------------------------
+# Required schedule
+# ---------------------------------------------------------------------
+#
+# The DigestAdapter is pull-mode. Create a Schedule row with the
+# digest cron expression from config/notifications.yaml and an
+# intended_agent that triggers the Section 4.2 carve-out:
+#
+#   name:             digest-delivery
+#   cron_expression:  30 7 * * *              # matches digest_schedule default
+#   source_type:      schedule
+#   source_instance:  digest-delivery
+#   payload:          {"adapter": "digest",
+#                      "intended_agent": "adapter:digest"}
+#
+# The dispatcher reads intended_agent off the EventEnvelope to
+# recognise the adapter carve-out; without it the fired event will
+# route through the normal dispatch-rules path instead of reaching
+# the adapter.
+#
+# Recipient, subject, and body are computed at send time — the
+# recipient is always config/notifications.yaml:teams_user; the
+# subject is "Agora digest — <YYYY-MM-DD>"; the body follows the
+# Section 8.5 structure (Activity summary / Needs attention / Silent
+# successes).
+#
+# Failure policy: if send_email fails, the adapter leaves its cursor
+# unadvanced and does NOT acknowledge any notifications — the next
+# scheduled fire retries the same batch. This is deliberate; a
+# silently-lost digest is worse than a duplicate.
+#
+# Teams delivery: when notifications.teams_enabled=true the adapter
+# still sends via email (Phase 6 Prompt 5 ships email only). A future
+# Teams-MCP session will flip the preferred-channel branch inside
+# DigestAdapter.poll() without changing this config file.

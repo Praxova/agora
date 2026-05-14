@@ -1,0 +1,44 @@
+# Top-level notification subsystem settings (Phase 6).
+#
+# Every field below has a sensible default in NotificationConfig, so
+# this file is optional. A missing file means: Teams disabled, Section
+# 8.8 default timeouts, digest at 07:30 daily. Env-var overrides (see
+# each field below) take precedence over the values here — use them
+# for CI/prod hygiene when editing checked-in YAML isn't appropriate.
+
+# Teams delivery is behind a Teams MCP server that's out of scope for
+# the event-driven daemon work. Flip to `true` once the Teams MCP
+# session ships; until then the notification subsystem logs a stub
+# line per would-be Teams call so operators see the hook fired.
+# Env override: AGORA_NOTIFICATIONS_TEAMS_ENABLED=1
+teams_enabled: false
+
+# The operator's email address / Teams user identifier. The digest
+# adapter uses this as the recipient for the daily email; the Teams
+# MCP will use it as the DM recipient once enabled.
+# Env override: AGORA_NOTIFICATIONS_TEAMS_USER
+teams_user: ""
+
+# When the daily digest fires. Standard 5-field cron. Default is
+# 07:30 daily. The digest adapter (Phase 6 Prompt 5) reads this when
+# creating / updating the Schedule row that triggers digest delivery.
+# Env override: AGORA_NOTIFICATIONS_DIGEST_SCHEDULE
+digest_schedule: "30 7 * * *"
+
+# A pending `normal`-urgency notification sitting longer than this
+# many hours tips over into Teams DM delivery (Section 8.2). The
+# mechanism is deferred; this value is read by a future scan.
+# Env override: AGORA_NOTIFICATIONS_NORMAL_TO_IMMEDIATE_HOURS
+normal_to_immediate_escalation_hours: 4
+
+# Pending approval notifications older than this are expired by the
+# per-tick scan (Phase 6 Prompt 6). Expiration rejects the underlying
+# bus message with reason `approval_timeout` per Section 8.7.
+# Env override: AGORA_NOTIFICATIONS_APPROVAL_EXPIRATION_HOURS
+approval_expiration_hours: 48
+
+# Pending escalation notifications older than this are expired by the
+# per-tick scan. 168 hours = 7 days. Digest notifications never expire
+# individually; they roll into each digest delivery.
+# Env override: AGORA_NOTIFICATIONS_ESCALATION_EXPIRATION_HOURS
+escalation_expiration_hours: 168
