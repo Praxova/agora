@@ -75,6 +75,11 @@ class LocalToolAgent:
         self.mcp = mcp_manager
         self.max_tool_rounds = max_tool_rounds
         self._connected = False
+        # ChatWidget compatibility: it reads ._history directly for message count
+        self._history: list = []
+        # ChatWidget assigns on_tool_call as an attribute
+        self.on_tool_call = None
+        self.voice_mode = False
 
     async def connect(self) -> None:
         """Connect provider and start MCP servers."""
@@ -284,3 +289,31 @@ class LocalToolAgent:
                 "input": event.tool_input,
             })
         return content
+
+    # ------------------------------------------------------------------
+    # ChatWidget compatibility stubs
+    # These methods are called by ChatWidget on whatever runtime it receives.
+    # LocalToolAgent doesn't maintain conversation history or stream to UI —
+    # it's a batch executor — but it must implement the interface.
+    # ------------------------------------------------------------------
+
+    async def load_history(self) -> list:
+        """Return empty history — local agent has no persistent conversation."""
+        return []
+
+    async def clear_history(self) -> int:
+        """No-op — local agent has no history to clear. Returns 0."""
+        return 0
+
+    async def send_message_streaming(self, content, attachments=None):
+        """Yield a single informational message instead of tool execution.
+
+        The ChatWidget calls this when the user types into the tool-proxy chat.
+        Direct conversation with the local agent isn't meaningful — it's a
+        batch executor. We return a helpful explanation rather than running
+        the task loop, which requires a structured TaskRequest.
+        """
+        yield "ℹ️ The Tool Proxy agent is a local execution engine, not a conversational agent.\n\nTo use it, have another agent call `delegate_tools` and this agent will execute the requested tool tasks locally using Ollama.\n\nYou can monitor its status in the **⚡ Hybrid** panel (Ctrl+Y)."
+
+    def set_on_tool_call(self, callback) -> None:
+        """No-op — local agent tool calls are not surfaced to the UI individually."""

@@ -1893,6 +1893,133 @@ async def agora_get_audit_trail(message_id: str) -> str:
 
 
 # ═══════════════════════════════════════════════════════════════════
+# MCP Tools — Local Task Delegation
+# ═══════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+async def agora_list_local_tasks(
+    status: str = "",
+    agent_id: str = "",
+    limit: int = 20,
+) -> str:
+    """List delegated local LLM tasks.
+
+    Returns recent local tasks with their status, requesting agent,
+    type, model, and timing information.
+
+    Args:
+        status: Filter by status (pending/running/completed/failed/delivered). Empty = all.
+        agent_id: Filter by requesting agent ID. Empty = all agents.
+        limit: Maximum number of tasks to return (default: 20).
+    """
+    pool = await _get_pool()
+    async with pool.acquire() as conn:
+        conditions = []
+        params = []
+        idx = 1
+
+        if status:
+            conditions.append(f"status = ${idx}")
+            params.append(status)
+            idx += 1
+        if agent_id:
+            conditions.append(f"requesting_agent = ${idx}")
+            params.append(agent_id)
+            idx += 1
+
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        params.append(limit)
+
+        rows = await conn.fetch(
+            f"SELECT * FROM local_tasks {where} ORDER BY created_at DESC LIMIT ${idx}",
+            *params,
+        )
+
+    tasks = []
+    for row in rows:
+        elapsed = None
+        if row["started_at"] and row["completed_at"]:
+            elapsed = (row["completed_at"] - row["started_at"]).total_seconds()
+        tasks.append({
+            "task_id": row["task_id"],
+            "requesting_agent": row["requesting_agent"],
+            "task_type": row["task_type"],
+            "status": row["status"],
+            "model": row["model"] or None,
+            "prompt_preview": row["prompt"][:100] + ("..." if len(row["prompt"]) > 100 else ""),
+            "elapsed_seconds": elapsed,
+            "created_at": str(row["created_at"]),
+        })
+
+    return json.dumps({"tasks": tasks, "count": len(tasks)}, indent=2, default=str)
+
+
+@mcp.tool()
+async def agora_get_local_task(task_id: str) -> str:
+    """Get full details of a specific local task.
+
+    Returns the complete task record including the full prompt,
+    result, error details, and all timestamps.
+
+    Args:
+        task_id: The task ID (supports prefix matching).
+    """
+    pool = await _get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT * FROM local_tasks WHERE task_id LIKE $1 ORDER BY created_at DESC LIMIT 1",
+            f"{task_id}%",
+        )
+
+    if not row:
+        return json.dumps({"error": f"No task found matching '{task_id}'"})
+
+    result = dict(row)
+    # Parse JSON metadata
+    if isinstance(result.get("metadata"), str):
+        try:
+            result["metadata"] = json.loads(result["metadata"])
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+    return json.dumps(result, indent=2, default=str)
+
+
+@mcp.tool()
+async def agora_local_task_stats() -> str:
+    """Get summary statistics for the local task delegation system.
+
+    Returns counts by status and per-agent breakdowns.
+    """
+    pool = await _get_pool()
+    async with pool.acquire() as conn:
+        # Counts by status
+        status_rows = await conn.fetch(
+            "SELECT status, COUNT(*) as count FROM local_tasks GROUP BY status",
+        )
+        by_status = {row["status"]: row["count"] for row in status_rows}
+
+        # Per-agent counts
+        agent_rows = await conn.fetch(
+            """SELECT requesting_agent, COUNT(*) as total,
+                      SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed,
+                      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed
+               FROM local_tasks
+               GROUP BY requesting_agent
+               ORDER BY total DESC""",
+        )
+        by_agent = [dict(r) for r in agent_rows]
+
+        total = sum(by_status.values())
+
+    return json.dumps({
+        "total_tasks": total,
+        "by_status": by_status,
+        "by_agent": by_agent,
+    }, indent=2, default=str)
+
+
+# ═══════════════════════════════════════════════════════════════════
 # Entry point
 # ═══════════════════════════════════════════════════════════════════
 
