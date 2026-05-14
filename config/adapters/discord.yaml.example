@@ -1,0 +1,49 @@
+# Example configuration for the DiscordAdapter (Phase 4, Prompt 3).
+# Copy to discord.yaml and edit; the loader reads every *.yaml file in
+# this directory and ignores anything that isn't .yaml / .yml.
+
+adapter_type: discord
+
+# Operator-level toggle. Set to true to activate at startup.
+enabled: false
+
+# The Discord channel ID (numeric snowflake) being monitored. Used as:
+#   - EventEnvelope.source_instance on every ingested message.
+#   - The "channel_id" argument to the read_messages MCP tool.
+source_instance: "1234567890"
+
+# Per-instance feature flag env var, layered on top of the top-level
+# AGORA_ENABLE_DISCORD_ADAPTER=1 gate in config.py.
+feature_flag_env: "AGORA_ENABLE_DISCORD_ADAPTER"
+
+# No poll_schedule_name — DiscordAdapter is push-mode and self-triggers.
+# No schedule row is needed; the adapter owns its own polling loop,
+# and the dispatcher never calls poll() on it.
+
+settings:
+  # How often the adapter's background loop calls read_messages.
+  # Defaults to 5.0 in the adapter code.
+  poll_interval_seconds: 5.0
+
+  # Per-tick read cap. Also used as the seeding fetch size on start().
+  # Defaults to 50.
+  max_messages_per_poll: 50
+
+# ---------------------------------------------------------------------
+# Routing the resulting events
+# ---------------------------------------------------------------------
+#
+# The adapter writes one event per new message to event_log with
+# source_type=discord and source_instance=<this channel ID>. The
+# dispatcher then routes those events via the dispatch_rules table or
+# the event's intended_agent hint. To route everything in this channel
+# to a specific agent, add a dispatch_rules row:
+#
+#   source_type:     discord
+#   source_instance: "1234567890"     # the channel ID above
+#   agent_id:        bluewriter-em
+#   priority:        100
+#   active:          true
+#
+# Create via direct SQL or an admin tool; CRUD is covered by
+# DispatchRuleManager.create().

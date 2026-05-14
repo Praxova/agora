@@ -1,0 +1,70 @@
+# Example configuration for the WebhookAdapter (Phase 4, Prompt 4).
+# Copy to webhook.yaml and edit; the loader reads every *.yaml file in
+# this directory and ignores anything that isn't .yaml / .yml.
+#
+# IMPORTANT: only ONE WebhookAdapter runs per process. Its HTTP server
+# listens on a single (host, port) pair and serves multiple endpoints.
+# Each endpoint becomes a distinct EventEnvelope.source_instance. Post
+# to it at:
+#
+#     POST http://<host>:<port>/webhook/<source_instance>
+#
+
+adapter_type: webhook
+
+# Operator-level toggle.
+enabled: false
+
+# AdapterConfig requires a source_instance field. For the webhook adapter
+# this is informational — real endpoint identities live in settings.endpoints.
+source_instance: "default"
+
+# Per-instance feature flag env var, layered on top of the top-level
+# AGORA_ENABLE_WEBHOOK_ADAPTER=1 gate in config.py.
+feature_flag_env: "AGORA_ENABLE_WEBHOOK_ADAPTER"
+
+# No poll_schedule_name — WebhookAdapter is push-mode and receives
+# requests over HTTP. No schedule row is needed.
+
+settings:
+  # Bind address. Default is 127.0.0.1; change to 0.0.0.0 only when the
+  # adapter is fronted by a trusted reverse proxy.
+  host: "127.0.0.1"
+  port: 8765
+
+  # Per-endpoint configuration. Each entry becomes one accepted
+  # source_instance — the URL suffix callers POST to.
+  endpoints:
+    - source_instance: "ci-pipeline"
+      # Pre-shared secret. Reference an environment variable rather
+      # than hardcoding the literal value — secrets never belong in
+      # version control. The adapter compares the X-Agora-Webhook-Secret
+      # header against this value; mismatches return 401.
+      secret: "${WEBHOOK_SECRET_CI}"
+      # Optional routing hint carried on the EventEnvelope. Omit or set
+      # to null to let the dispatcher route via dispatch_rules.
+      intended_agent: "engineering-manager"
+      priority: "normal"
+
+    - source_instance: "marketing-hook"
+      secret: null          # No auth; do NOT do this for public endpoints.
+      intended_agent: null
+      priority: "high"
+
+# ---------------------------------------------------------------------
+# Idempotency
+# ---------------------------------------------------------------------
+#
+# Callers can include an "idempotency_key" field in the POST body. It
+# becomes the EventEnvelope source_dedup_key so the same request
+# transmitted twice produces exactly one event. POSTs without this field
+# are not deduplicated — each request produces a new event.
+#
+# Example curl:
+#
+#     curl -X POST http://127.0.0.1:8765/webhook/ci-pipeline \
+#          -H "Content-Type: application/json" \
+#          -H "X-Agora-Webhook-Secret: $WEBHOOK_SECRET_CI" \
+#          -d '{"idempotency_key": "build-42",
+#               "event": "build_failed",
+#               "repo": "agora"}'
