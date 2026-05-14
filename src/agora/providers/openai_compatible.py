@@ -82,6 +82,7 @@ class OpenAICompatibleProvider(LLMProvider):
         messages: list[dict[str, Any]],
         system_prompt: str,
         tools: list[ToolDefinition] | None = None,
+        system_prompt_blocks: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Stream a response from the OpenAI-compatible API.
 
@@ -219,6 +220,7 @@ class OpenAICompatibleProvider(LLMProvider):
         messages: list[dict[str, Any]],
         system_prompt: str,
         tools: list[ToolDefinition] | None = None,
+        system_prompt_blocks: list[dict[str, Any]] | None = None,
     ) -> tuple[str, list[StreamEvent], TokenUsage | None]:
         """Send a message and collect the complete response.
 
