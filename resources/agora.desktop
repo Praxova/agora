@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Agora
+Comment=Linux-native multi-agent orchestration platform
+Exec=agora-gui
+Icon=/home/alton/projects/agora/src/agora/ui/assets/agora-icon.png
+Terminal=false
+Categories=Development;Utility;
+Keywords=ai;agent;claude;orchestration;
+StartupWMClass=agora

@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Agora Agent Builder</title>
+<style>
+  :root {
+    --bg: #0f172a; --surface: #1e293b; --surface2: #334155;
+    --border: #475569; --text: #e2e8f0; --muted: #94a3b8;
+    --accent: #3b82f6; --accent-hover: #2563eb;
+    --danger: #ef4444; --success: #22c55e;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    background: var(--bg); color: var(--text);
+    padding: 20px; line-height: 1.5;
+  }
+  h1 { font-size: 1.5rem; margin-bottom: 4px; }
+  .subtitle { color: var(--muted); font-size: 0.85rem; margin-bottom: 20px; }
+  .tab-bar {
+    display: flex; gap: 4px; flex-wrap: wrap;
+    border-bottom: 2px solid var(--surface2); margin-bottom: 16px; padding-bottom: 0;
+  }
+  .tab {
+    padding: 8px 16px; border-radius: 6px 6px 0 0; cursor: pointer;
+    background: var(--surface); color: var(--muted); border: 1px solid transparent;
+    font-size: 0.85rem; transition: all 0.15s;
+  }
+  .tab:hover { color: var(--text); background: var(--surface2); }
+  .tab.active { color: var(--accent); background: var(--surface2); border-color: var(--border); border-bottom-color: var(--surface2); font-weight: 600; }
+  .tab.add-tab { color: var(--success); font-weight: bold; font-size: 1rem; }
+  .tab .close { margin-left: 8px; color: var(--danger); font-weight: bold; cursor: pointer; opacity: 0.6; }
+  .tab .close:hover { opacity: 1; }
+  .agent-form { display: none; }
+  .agent-form.active { display: block; }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .form-group { display: flex; flex-direction: column; gap: 4px; }
+  .form-group.full { grid-column: 1 / -1; }
+  label.field-label { font-size: 0.8rem; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; }
+  input, select, textarea {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text); padding: 8px 12px; font-size: 0.9rem; font-family: inherit;
+  }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px rgba(59,130,246,0.2); }
+  textarea { resize: vertical; min-height: 80px; }
+  textarea.tall { min-height: 200px; }
+  .mcp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; }
+  .mcp-item {
+    display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+    cursor: pointer; transition: all 0.15s;
+  }
+  .mcp-item:hover { border-color: var(--accent); }
+  .mcp-item.checked { border-color: var(--accent); background: rgba(59,130,246,0.1); }
+  .mcp-item input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; cursor: pointer; }
+  .mcp-label { font-size: 0.85rem; cursor: pointer; }
+  .mcp-id { font-size: 0.7rem; color: var(--muted); }
+  .actions { display: flex; gap: 12px; margin-top: 24px; justify-content: flex-end; flex-wrap: wrap; }
+  button {
+    padding: 10px 20px; border-radius: 6px; border: none; cursor: pointer;
+    font-size: 0.9rem; font-weight: 600; transition: all 0.15s;
+  }
+  .btn-primary { background: var(--accent); color: white; }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-danger { background: var(--danger); color: white; }
+  .btn-secondary { background: var(--surface2); color: var(--text); border: 1px solid var(--border); }
+  .btn-secondary:hover { background: var(--border); }
+  .btn-success { background: var(--success); color: white; }
+  .output-area {
+    margin-top: 24px; padding: 16px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 8px; display: none;
+  }
+  .output-area h3 { margin-bottom: 8px; font-size: 1rem; }
+  .output-area pre {
+    background: var(--bg); padding: 12px; border-radius: 6px;
+    overflow-x: auto; font-size: 0.8rem; line-height: 1.4;
+    max-height: 500px; overflow-y: auto; white-space: pre-wrap;
+  }
+  .output-area .copy-btn { margin-top: 8px; }
+  .existing-badge {
+    display: inline-block; font-size: 0.65rem; padding: 2px 6px;
+    background: var(--accent); color: white; border-radius: 3px;
+    margin-left: 6px; vertical-align: middle;
+  }
+  .toast {
+    position: fixed; bottom: 20px; right: 20px; padding: 12px 20px;
+    background: var(--success); color: white; border-radius: 8px;
+    font-weight: 600; display: none; z-index: 1000; animation: fadeIn 0.2s;
+  }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+</style>
+</head>
+<body>
+
+<h1>🏛 Agora Agent Builder</h1>
+<p class="subtitle">Create or update agents in bulk. Fill in the forms, then Export JSON and paste it into Claude for processing.</p>
+
+<div class="tab-bar" id="tabBar"></div>
+<div id="formsContainer"></div>
+
+<div class="actions">
+  <button class="btn-secondary" onclick="loadExisting()">📥 Load Existing Agents</button>
+  <button class="btn-danger" onclick="clearAll()">🗑 Clear All</button>
+  <button class="btn-success" onclick="exportAll()">📋 Export All → JSON</button>
+</div>
+
+<div class="output-area" id="outputArea">
+  <h3>📋 Export — paste this into Claude</h3>
+  <pre id="outputPre"></pre>
+  <button class="btn-primary copy-btn" onclick="copyOutput()">Copy to Clipboard</button>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const MCP_SERVERS = [
+  { id: "agora-admin", name: "Agora Admin" },
+  { id: "bluewriter", name: "BlueWriter" },
+  { id: "bluewriter-git", name: "BlueWriter Git" },
+  { id: "cloudflare-dns-analytics", name: "Cloudflare DNS Analytics" },
+  { id: "cloudflare-docs", name: "Cloudflare Docs" },
+  { id: "cloudflare-workers", name: "Cloudflare Workers" },
+  { id: "desktop-commander", name: "Desktop Commander" },
+  { id: "filesystem", name: "Filesystem" },
+  { id: "github", name: "GitHub-AltonLord" },
+  { id: "journalist-outreach", name: "Journalist Outreach" },
+  { id: "quantumbi", name: "QuantumBI" },
+];
+
+const MODELS = [
+  "claude-sonnet-4-5-20250929",
+  "claude-opus-4-5-20250929",
+  "claude-haiku-4-5-20251001",
+];
+
+const EXISTING = [
+  { agent_id: "it-agent-dev-ops", name: "IT Agent Dev-Ops", description: "dev-ops", capabilities: ["Agora"], system_prompt: "", model: "claude-sonnet-4-5-20250929", mcp: ["agora-admin"] },
+  { agent_id: "it-agent-dev", name: "IT Agent Developer", description: "Development agent for the Lucid IT Agent project", capabilities: ["Python development (Griptape 1.9.0 framework)", ".NET/C# development (Blazor Server, .NET 8)", "ServiceNow REST API integration", "Active Directory operations and tooling", "IT helpdesk automation design"], system_prompt: "", model: "claude-sonnet-4-5-20250929", mcp: ["filesystem"] },
+  { agent_id: "marketing-manger", name: "Marketing Manager", description: "Owns branding, customer awareness, customer outreach and all things related to who we are as Praxova.", capabilities: ["wordsmith, communications, website management"], system_prompt: "", model: "claude-sonnet-4-5-20250929", mcp: [] },
+  { agent_id: "quantumbi-developer", name: "QuantumBI Developer", description: "Software Developer for the QuantumBI project.", capabilities: ["Python development", "SQL and database operations", "data pipeline implementation", "API development"], system_prompt: "", model: "claude-sonnet-4-5-20250929", mcp: ["quantumbi"] },
+  { agent_id: "quantumbi-engineer", name: "QuantumBI Engineering Manager", description: "Engineering Manager for the QuantumBI project.", capabilities: ["QuantumBI architecture", "business intelligence system design", "data pipeline architecture", "database design"], system_prompt: "", model: "claude-sonnet-4-5-20250929", mcp: ["quantumbi"] },
+];
+
+let agents = [];
+let activeTab = 0;
+
+function createAgent(data = {}) {
+  return {
+    agent_id: data.agent_id || "",
+    name: data.name || "",
+    description: data.description || "",
+    capabilities: (data.capabilities || []).join(", "),
+    system_prompt: data.system_prompt || "",
+    model: data.model || MODELS[0],
+    mcp: data.mcp || [],
+    isExisting: data.isExisting || false,
+  };
+}
+
+function slugify(name) {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+}
+
+function esc(s) { return (s||'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+function render() {
+  const tabBar = document.getElementById('tabBar');
+  const container = document.getElementById('formsContainer');
+
+  tabBar.innerHTML = agents.map((a, i) => `
+    <div class="tab ${i === activeTab ? 'active' : ''}" onclick="switchTab(${i})">
+      ${esc(a.name) || 'New Agent'}
+      ${a.isExisting ? '<span class="existing-badge">existing</span>' : ''}
+      <span class="close" onclick="event.stopPropagation(); removeAgent(${i})" title="Remove">×</span>
+    </div>
+  `).join('') + `<div class="tab add-tab" onclick="addAgent()">＋ Add Agent</div>`;
+
+  container.innerHTML = agents.map((a, i) => `
+    <div class="agent-form ${i === activeTab ? 'active' : ''}" data-index="${i}">
+      <div class="form-grid">
+        <div class="form-group">
+          <label class="field-label">Agent ID (slug)</label>
+          <input type="text" value="${esc(a.agent_id)}" placeholder="e.g. engineering-manager"
+                 onchange="update(${i}, 'agent_id', this.value)" ${a.isExisting ? 'readonly style="opacity:0.6"' : ''}>
+        </div>
+        <div class="form-group">
+          <label class="field-label">Display Name</label>
+          <input type="text" value="${esc(a.name)}" placeholder="e.g. Engineering Manager"
+                 oninput="update(${i}, 'name', this.value); ${!a.isExisting ? `if(!agents[${i}]._idManual) update(${i}, 'agent_id', slugify(this.value))` : ''}; render()">
+        </div>
+        <div class="form-group full">
+          <label class="field-label">Description</label>
+          <textarea onchange="update(${i}, 'description', this.value)"
+                    placeholder="What this agent owns and is responsible for...">${esc(a.description)}</textarea>
+        </div>
+        <div class="form-group full">
+          <label class="field-label">Capabilities (comma-separated)</label>
+          <input type="text" value="${esc(a.capabilities)}"
+                 onchange="update(${i}, 'capabilities', this.value)"
+                 placeholder="Python development, API design, testing...">
+        </div>
+        <div class="form-group">
+          <label class="field-label">Model</label>
+          <select onchange="update(${i}, 'model', this.value)">
+            ${MODELS.map(m => `<option value="${m}" ${a.model === m ? 'selected' : ''}>${modelLabel(m)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="field-label">&nbsp;</label>
+          <div style="font-size:0.8rem; color:var(--muted); padding-top:8px;">
+            ${a.isExisting ? '✏️ Updating existing agent' : '✨ New agent — will be created'}
+          </div>
+        </div>
+        <div class="form-group full">
+          <label class="field-label">System Prompt</label>
+          <textarea class="tall" onchange="update(${i}, 'system_prompt', this.value)"
+                    placeholder="You are [Agent Name], responsible for...">${esc(a.system_prompt)}</textarea>
+        </div>
+        <div class="form-group full">
+          <label class="field-label">MCP Servers</label>
+          <div class="mcp-grid">
+            ${MCP_SERVERS.map(s => `
+              <label class="mcp-item ${a.mcp.includes(s.id) ? 'checked' : ''}">
+                <input type="checkbox" ${a.mcp.includes(s.id) ? 'checked' : ''}
+                       onchange="toggleMcp(${i}, '${s.id}', this.checked)">
+                <div>
+                  <div class="mcp-label">${s.name}</div>
+                  <div class="mcp-id">${s.id}</div>
+                </div>
+              </label>
+            `).join('')}
+          </div>
+        </div>
+      </div>
+    </div>
+  `).join('');
+}
+
+function modelLabel(m) {
+  return m.replace('claude-', '').replace(/-\d{8}$/, '').replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function update(i, field, value) { agents[i][field] = value; }
+function toggleMcp(i, id, checked) {
+  if (checked && !agents[i].mcp.includes(id)) agents[i].mcp.push(id);
+  if (!checked) agents[i].mcp = agents[i].mcp.filter(x => x !== id);
+  render();
+}
+function addAgent() { agents.push(createAgent()); activeTab = agents.length - 1; render(); }
+function removeAgent(i) {
+  if (agents.length <= 1) { toast("Can't remove the last agent"); return; }
+  agents.splice(i, 1);
+  if (activeTab >= agents.length) activeTab = agents.length - 1;
+  render();
+}
+function switchTab(i) { activeTab = i; render(); }
+
+function loadExisting() {
+  agents = EXISTING.map(a => createAgent({ ...a, isExisting: true }));
+  activeTab = 0; render();
+  toast(`Loaded ${agents.length} existing agents`);
+}
+
+function clearAll() {
+  agents = [createAgent()]; activeTab = 0;
+  document.getElementById('outputArea').style.display = 'none';
+  render();
+}
+
+function exportAll() {
+  const output = agents.map(a => ({
+    action: a.isExisting ? "update" : "create",
+    agent_id: a.agent_id.trim(),
+    name: a.name.trim(),
+    description: a.description.trim(),
+    capabilities: a.capabilities.split(',').map(c => c.trim()).filter(Boolean),
+    system_prompt: a.system_prompt.trim(),
+    model: a.model,
+    mcp_servers: a.mcp,
+  })).filter(a => a.agent_id);
+
+  if (!output.length) { toast("No agents to export!"); return; }
+  const invalid = output.filter(a => !a.name);
+  if (invalid.length) { toast("Some agents are missing a name!"); return; }
+
+  document.getElementById('outputPre').textContent = JSON.stringify(output, null, 2);
+  document.getElementById('outputArea').style.display = 'block';
+  document.getElementById('outputArea').scrollIntoView({ behavior: 'smooth' });
+  toast(`Exported ${output.length} agent(s) — copy and paste into Claude`);
+}
+
+function copyOutput() {
+  navigator.clipboard.writeText(document.getElementById('outputPre').textContent)
+    .then(() => toast('Copied to clipboard!'));
+}
+
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.style.display = 'block';
+  setTimeout(() => t.style.display = 'none', 2500);
+}
+
+// Init
+agents = [createAgent()];
+render();
+</script>
+</body>
+</html>

@@ -26,6 +26,9 @@ dependencies = [
     "httpx>=0.25.0",
     "sounddevice>=0.4.6",
     "numpy>=1.24",
+    "croniter>=2.0",
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
 ]
 
 [project.optional-dependencies]
