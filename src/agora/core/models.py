@@ -9,9 +9,9 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 # ---------------------------------------------------------------------------
 # Enums
@@ -100,6 +100,38 @@ class MCPRegistryEntry(BaseModel):
     transport: str = "stdio"              # "stdio" or "sse"
 
 
+class ExecutionBudgets(BaseModel):
+    """Per-agent execution budgets used by the runtime and dispatcher.
+
+    Only the HARD budgets and the daily cost ceiling are enforced
+    today (Phase 3). The design doc's soft-warning budget
+    (wake_up_time_soft_seconds) is deliberately omitted here — soft
+    warnings are deferred to a follow-on phase (Section 6.2 soft-
+    warning path).
+
+    Defaults match Section 4.5:
+      - wake_up_time_hard_seconds: 600    (10 minutes)
+      - wake_up_cost_usd: 1.00
+      - daily_cost_usd: 20.00
+    """
+    wake_up_time_hard_seconds: int = 600
+    wake_up_cost_usd: float = 1.00
+    daily_cost_usd: float = 20.00
+
+
+class NotificationRouting(BaseModel):
+    """Per-agent urgency routing for Section 8 notifications.
+
+    Only consumed by the notification subsystem; absent on an agent
+    means "use defaults" — approval_urgency=normal,
+    escalation_urgency=normal. Per Section 8.3, agents that post
+    publicly (Marketing Manager, Virtual-CEO) should explicitly
+    declare approval_urgency=immediate in their YAML.
+    """
+    approval_urgency: Literal["immediate", "normal"] = "normal"
+    escalation_urgency: Literal["normal", "digest"] = "normal"
+
+
 class AgentConfig(BaseModel):
     """Full configuration for an agent.
 
@@ -120,6 +152,17 @@ class AgentConfig(BaseModel):
     working_directory: str = ""           # For code agents: project directory path
     venv_path: str = ""                   # For code agents: path to Python venv
     thinking_budget_tokens: int | None = None  # Enable extended thinking (min 1024, Opus/Sonnet 4+ only)
+    execution_budgets: ExecutionBudgets | None = None  # Phase 3: per-wake-up + daily budgets
+    triage_mode: str = "strict"    # "strict" | "permissive" per Section 7.7.
+                                   # Only consumed by the dispatcher's triage
+                                   # timeout fallback (Phase 5 Prompt 4) and
+                                   # read from the tool-proxy agent's config.
+                                   # Any other agent carrying this field has
+                                   # no effect.
+    notification: NotificationRouting | None = None  # Phase 6: per-agent
+                                   # urgency routing. None means "use defaults"
+                                   # — the notification subsystem calls
+                                   # `agent.notification or NotificationRouting()`.
     mcp_servers: list[MCPServerConfig] = Field(default_factory=list)
     provider: ProviderConfigModel | None = None  # V2 provider config (optional for backward compat)
 
@@ -254,3 +297,257 @@ class ApprovalAudit(BaseModel):
     edited_content: str | None = None     # Content after edit (if action == EDITED)
     reason: str = ""                      # Optional reason for rejection
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+
+# ---------------------------------------------------------------------------
+# Event Envelope (event-driven daemon architecture)
+# ---------------------------------------------------------------------------
+
+class EventSourceType(StrEnum):
+    """Source type for event envelopes. Extend by adding values here and
+    adding a corresponding source adapter."""
+    EMAIL = "email"
+    DISCORD = "discord"
+    SERVICENOW = "servicenow"
+    WEBHOOK = "webhook"
+    SCHEDULE = "schedule"
+    TEAMS = "teams"
+    BUS = "bus"
+
+
+class EventPriority(StrEnum):
+    """Coarse priority hint for event dispatch ordering."""
+    LOW = "low"
+    NORMAL = "normal"
+    HIGH = "high"
+
+
+class EventProcessingStatus(StrEnum):
+    """Lifecycle state of an event in the event_log table."""
+    RECEIVED = "received"
+    DISPATCHED = "dispatched"
+    DISPATCHED_TO_TRIAGE = "dispatched_to_triage"
+    PROCESSED = "processed"
+    IGNORED = "ignored"
+    FAILED = "failed"
+    TRIAGE_TIMEOUT = "triage_timeout"
+
+
+class AgentExecutionStatus(StrEnum):
+    """Lifecycle state of a single agent wake-up in agent_executions."""
+    ACTIVE = "active"
+    COMPLETED = "completed"
+    COMPLETED_WITH_HANDOFF = "completed_with_handoff"
+    TIMEOUT = "timeout"
+    COST_EXCEEDED = "cost_exceeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class EventEnvelope(BaseModel):
+    """Unified envelope produced by every source adapter.
+
+    Source adapters translate heterogeneous inputs (email, Discord, webhooks,
+    scheduled ticks, bus broadcasts) into this single shape so that the rest
+    of the platform — dispatch, triage, execution — is source-agnostic.
+    """
+
+    event_id: str = Field(
+        default_factory=lambda: str(uuid.uuid4()),
+        description="Unique identifier, generated on ingestion.",
+    )
+    source_type: EventSourceType = Field(
+        description="Which kind of source produced this event.",
+    )
+    source_instance: str = Field(
+        description="Specific instance of the source (e.g. email address, channel ID).",
+    )
+    received_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC),
+        description="UTC timestamp of ingestion into Agora.",
+    )
+    origin_at: datetime | None = Field(
+        default=None,
+        description="UTC timestamp of when the event originated at the source, if known.",
+    )
+    thread_key: str | None = Field(
+        default=None,
+        description=(
+            "Identifies the conversational thread this event belongs to. "
+            "Same thread_key across events enables per-thread context continuity."
+        ),
+    )
+    intended_agent: str | None = Field(
+        default=None,
+        description=(
+            "Agent ID hint from the source. Strong hint, not an override. "
+            "The dispatcher respects this unless the agent doesn't exist."
+        ),
+    )
+    priority: EventPriority = Field(
+        default=EventPriority.NORMAL,
+        description="Coarse priority for dispatch ordering.",
+    )
+    payload: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Source-specific data. Schema is source_type-dependent.",
+    )
+    metadata: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Additional context: trace IDs, upstream correlation IDs, "
+            "source_dedup_key, etc."
+        ),
+    )
+    processing_status: EventProcessingStatus = Field(
+        default=EventProcessingStatus.RECEIVED,
+        description="Current lifecycle state.",
+    )
+
+    model_config = ConfigDict(use_enum_values=True)
+
+    @property
+    def source_dedup_key(self) -> str | None:
+        """Stable source-derived dedup key, stored in metadata.
+        Set by source adapters that support deduplication."""
+        return self.metadata.get("source_dedup_key")
+
+
+# ---------------------------------------------------------------------------
+# Schedules (event-driven daemon architecture)
+# ---------------------------------------------------------------------------
+
+class Schedule(BaseModel):
+    """A recurring schedule that fires EventEnvelopes into event_log.
+
+    The cron_expression column stores either a standard 5-field cron
+    expression or an interval spec like "every 15 minutes". Both formats
+    are parsed by agora.core.schedule_expression.compute_next_fire().
+    """
+    schedule_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    cron_expression: str
+    source_type: EventSourceType
+    source_instance: str = ""
+    payload: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+    last_fired_at: datetime | None = None
+    next_fire_at: datetime
+    owner_agent: str = ""
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    model_config = ConfigDict(use_enum_values=True)
+
+
+# ---------------------------------------------------------------------------
+# Dispatch rules (event-driven daemon architecture)
+# ---------------------------------------------------------------------------
+
+class DispatchRule(BaseModel):
+    """A routing rule mapping (source_type, source_instance) → agent_id.
+
+    Used by the Dispatcher to decide which agent handles a given event
+    when the event's intended_agent hint does not resolve. See
+    agora.core.dispatch_rules.route_event() for the full priority order.
+    """
+    rule_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    source_type: EventSourceType
+    source_instance: str | None = None  # None = type-wide default
+    agent_id: str
+    priority: int = 100                 # lower number wins on tie
+    active: bool = True
+    notes: str = ""
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    model_config = ConfigDict(use_enum_values=True)
+
+
+# ---------------------------------------------------------------------------
+# Triage rules (event-driven daemon architecture, Phase 5)
+# ---------------------------------------------------------------------------
+
+class TriageRule(BaseModel):
+    """A classification rule for the triage layer.
+
+    Every event whose (source_type, source_instance) pair matches
+    exactly, or whose source_type matches a NULL-source_instance rule,
+    flows through the tool-proxy agent's triage role before reaching
+    its target agent. See agora.core.triage_rules.TriageRuleManager.find_match()
+    for resolution semantics.
+    """
+    rule_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    source_type: EventSourceType
+    source_instance: str | None = None  # None = type-wide rule
+    target_agent: str                   # where forwarded events land
+    classification_prompt: str = ""
+    forward_threshold: str = "moderate"
+    active: bool = True
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    notes: str = ""
+
+    model_config = ConfigDict(use_enum_values=True)
+
+
+# ---------------------------------------------------------------------------
+# Agent executions (event-driven daemon architecture)
+# ---------------------------------------------------------------------------
+
+class AgentExecution(BaseModel):
+    """One agent wake-up tracked for concurrency, cost, and audit.
+
+    The runtime writes this row at the start of send_message /
+    send_message_streaming and updates it at the end with final status
+    and cost_incurred. The dispatcher reads the count of rows where
+    ended_at is null to enforce MAX_ACTIVE, and sums cost_incurred per
+    agent per day to enforce the daily cost ceiling (Section 4.5).
+    """
+    execution_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    agent_id: str
+    triggering_event_id: str | None = None   # null for GUI/CLI wakeups
+    started_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    ended_at: datetime | None = None
+    status: AgentExecutionStatus = AgentExecutionStatus.ACTIVE
+    cost_incurred: float = 0.0
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    model_config = ConfigDict(use_enum_values=True)
+
+
+# ---------------------------------------------------------------------------
+# Local Task Delegation (KAIROS-inspired event-driven pattern)
+# ---------------------------------------------------------------------------
+
+class LocalTaskStatus(StrEnum):
+    """Lifecycle of a delegated local LLM task."""
+    PENDING = "pending"          # Waiting for local LLM to pick up
+    RUNNING = "running"          # Local LLM is processing
+    COMPLETED = "completed"      # Result ready
+    FAILED = "failed"            # Local LLM errored
+    DELIVERED = "delivered"      # Result pushed to requesting agent via bus
+
+
+class LocalTask(BaseModel):
+    """A task delegated from a cloud LLM agent to the local LLM.
+
+    The cloud agent fires-and-forgets via the delegate_local_task tool.
+    The local LLM worker picks it up, processes it, writes the result,
+    and fires PG NOTIFY. The TaskDaemon catches the notification and
+    delivers the result as a bus message to the requesting agent.
+    """
+    task_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    requesting_agent: str             # agent_id that delegated the task
+    task_type: str = "general"        # category hint for the local LLM
+    prompt: str                       # the actual task description / prompt
+    context: str = ""                 # optional additional context
+    result: str = ""                  # filled by the local LLM on completion
+    status: LocalTaskStatus = LocalTaskStatus.PENDING
+    model: str = ""                   # which local model processed it
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    error: str = ""                   # error message if failed
+    metadata: dict[str, Any] = Field(default_factory=dict)

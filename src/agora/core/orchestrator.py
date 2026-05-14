@@ -35,11 +35,24 @@ from agora.core.config import (
     SYNC_TIMEOUT_SECONDS,
 )
 from agora.core.database import Database
-from agora.core.models import BusMessage, DeliveryStatus, MessageType
+from agora.core.models import (
+    BusMessage,
+    DeliveryStatus,
+    MessageType,
+    NotificationRouting,
+)
+from agora.core.notifications import (
+    NotificationRequest,
+    NotificationType,
+    NotificationUrgency,
+)
 from agora.core.registry import AgentRegistry
 from agora.core.runtime import AgentRuntime
 from agora.core.workspace import WorkspaceManager
 from agora.core.attachments import AttachmentManager
+from agora.core.consolidator import ResultConsolidator
+from agora.core.local_tasks import LocalTaskDaemon, LocalTaskManager, LocalTaskWorker
+from agora.core.tick_daemon import AgentTickDaemon
 from agora.mcp.manager import MCPManager
 
 # Lazy imports to avoid hard dependencies
@@ -99,11 +112,61 @@ class Orchestrator:
         if UsageTracker is not None:
             self.usage_tracker = UsageTracker(db)
 
+        # Agent execution tracking (Phase 3) — brackets every wake-up in
+        # agent_executions for MAX_ACTIVE serialization, cost accounting,
+        # and orphan recovery. Always on; the dispatcher consumes it.
+        from agora.core.agent_executions import AgentExecutionManager
+        self.executions = AgentExecutionManager(db)
+
         # Human-in-the-loop supervision (3.4)
         self._supervised_agents: set[str] = set()
         # Callback notifies the UI when a message needs approval.
         # Signature: (message: BusMessage) -> None
         self.on_approval_needed: Callable[[BusMessage], None] | None = None
+        # Phase 6 Prompt 2: slot for the escalation-needed UI hook that
+        # Phase 6 Prompt 4's EscalationPanel will wire. Fires from
+        # _on_new_notification when an ESCALATION-type notification
+        # lands. Kept None here so Prompt 2 doesn't depend on Prompt 4.
+        self.on_escalation_needed: (
+            Callable[[NotificationRequest], None] | None
+        ) = None
+
+        # Phase 6 notification subsystem. Constructed only when
+        # ENABLE_NOTIFICATIONS is on; otherwise the approval fan-out
+        # falls through to the legacy callback — a pure no-op vs
+        # pre-Phase-6 behaviour, per Section 11.7's no-regression rule.
+        from agora.core import config as _config
+        self.notification_manager = None  # type: ignore[var-annotated]
+        if _config.ENABLE_NOTIFICATIONS:
+            from agora.core.event_log import EventLog
+            from agora.core.notification_config import (
+                load_notification_config,
+            )
+            from agora.core.notifications import NotificationManager
+            self.notification_manager = NotificationManager(
+                db=self.db,
+                config=load_notification_config(),
+                on_new_notification=self._on_new_notification,
+                bus=self.bus,
+                event_log=EventLog(self.db),
+            )
+
+        # Local task delegation (KAIROS-inspired)
+        self.task_manager = LocalTaskManager(db)
+        self.consolidator = ResultConsolidator()
+        self.task_daemon = LocalTaskDaemon(db, bus, self.task_manager, self.consolidator)
+        self.task_worker = LocalTaskWorker(self.task_manager)
+
+        # Agent tick daemon (KAIROS-inspired autonomous activation)
+        # Requires a ProjectManager — set via set_project_manager() after init
+        self.tick_daemon: AgentTickDaemon | None = None
+        self._project_manager = None
+
+        # Event-driven daemon architecture (Phases 3–4). Lazily
+        # constructed by start_event_system() when the feature flags
+        # allow, torn down in release_all().
+        self.dispatcher = None    # type: ignore[assignment]  # Dispatcher | None
+        self.adapter_manager = None  # type: ignore[assignment]  # AdapterManager | None
 
     # -----------------------------------------------------------------
     # Runtime lifecycle
@@ -167,6 +230,8 @@ class Orchestrator:
             workspace=self.workspace,
             usage_tracker=self.usage_tracker,
             attachment_manager=self.attachment_manager,
+            task_manager=self.task_manager,
+            executions=self.executions,
         )
         self._runtimes[agent_id] = runtime
         logger.info(
@@ -312,7 +377,41 @@ class Orchestrator:
         logger.info("Released runtime for %s", agent_id)
 
     async def release_all(self) -> None:
-        """Release all active runtimes and stop all MCP servers."""
+        """Release all active runtimes, MCP servers, and local task services."""
+        # Stop adapter manager (push-mode adapters + adapter-owned MCPs)
+        # before the main MCP manager teardown so adapters can shut down
+        # cleanly while their dependencies are still alive.
+        if self.adapter_manager is not None:
+            try:
+                await self.adapter_manager.stop()
+            except Exception:
+                logger.exception("Error stopping adapter manager")
+            self.adapter_manager = None
+
+        # Stop dispatcher (event-driven daemon)
+        if self.dispatcher is not None:
+            try:
+                await self.dispatcher.stop()
+            except Exception:
+                logger.exception("Error stopping dispatcher")
+            self.dispatcher = None
+
+        # Stop tick daemon
+        if self.tick_daemon:
+            try:
+                await self.tick_daemon.stop()
+            except Exception:
+                logger.debug("Error stopping tick daemon", exc_info=True)
+        # Stop local task daemon and worker
+        try:
+            await self.task_worker.stop()
+        except Exception:
+            logger.debug("Error stopping task worker", exc_info=True)
+        try:
+            await self.task_daemon.stop()
+        except Exception:
+            logger.debug("Error stopping task daemon", exc_info=True)
+
         for mgr in self._mcp_managers.values():
             try:
                 await mgr.stop()
@@ -329,6 +428,139 @@ class Orchestrator:
         count = len(self._runtimes)
         self._runtimes.clear()
         logger.info("Released %d runtime(s)", count)
+
+    def set_project_manager(self, pm) -> None:
+        """Wire the project manager and create the tick daemon.
+
+        Called after both the orchestrator and project manager are
+        initialized (they have a circular dependency — the PM needs
+        the registry which the orchestrator also holds).
+        """
+        self._project_manager = pm
+        self.tick_daemon = AgentTickDaemon(self.db, self, pm)
+        logger.info("Project manager set, tick daemon created")
+
+    async def start_local_tasks(self) -> None:
+        """Start the local task daemon (PG LISTEN) and worker (Ollama dispatch).
+
+        Also starts the agent tick daemon if a project manager is wired.
+        Call this after the database is connected.
+        """
+        try:
+            await self.task_daemon.start()
+            await self.task_worker.start()
+            logger.info("Local task services started (daemon + worker)")
+        except Exception:
+            logger.exception("Failed to start local task services")
+
+        # Start tick daemon if project manager is available
+        if self.tick_daemon:
+            try:
+                await self.tick_daemon.start()
+                logger.info("Agent tick daemon started")
+            except Exception:
+                logger.exception("Failed to start tick daemon")
+
+    # -----------------------------------------------------------------
+    # Event-driven daemon architecture (Phase 3/4)
+    # -----------------------------------------------------------------
+
+    async def start_event_system(self) -> None:
+        """Start the dispatcher and adapter manager, when enabled.
+
+        No-op when ``ENABLE_EVENT_SYSTEM`` is False. When enabled, this
+        method is the single entry point the CLI and GUI call after
+        ``start_local_tasks()`` — it constructs the Dispatcher using
+        the orchestrator's existing dependencies, starts it, and then
+        calls ``start_adapters(self.dispatcher)``. This keeps the CLI
+        and GUI boot code as a one-liner.
+
+        Dispatcher construction happens here (rather than in __init__)
+        because the dispatcher takes an event_log and an optional
+        asyncpg LISTEN connection that only makes sense once the DB
+        pool is live and the caller is on an async context.
+        """
+        from agora.core import config as _config
+        if not _config.ENABLE_EVENT_SYSTEM:
+            return
+
+        # Triage rule load runs even when ENABLE_DISPATCHER is off so
+        # operators can stage rules in the DB against a quiescent
+        # dispatcher. The loader upserts by natural key; it never
+        # deletes rules it didn't create.
+        if _config.ENABLE_TRIAGE:
+            from agora.core.triage_rules import (
+                TriageRuleLoader, TriageRuleManager,
+            )
+            triage_mgr = TriageRuleManager(self.db)
+            try:
+                loaded = await TriageRuleLoader.load_all(
+                    triage_mgr, _config.TRIAGE_RULES_CONFIG_DIR,
+                )
+                logger.info(
+                    "TriageRuleLoader: upserted %d rule(s) from %s",
+                    len(loaded), _config.TRIAGE_RULES_CONFIG_DIR,
+                )
+            except Exception:
+                logger.exception(
+                    "TriageRuleLoader failed; continuing with whatever "
+                    "is already in the DB"
+                )
+
+        if _config.ENABLE_DISPATCHER and self.dispatcher is None:
+            from agora.core.dispatch_rules import DispatchRuleManager
+            from agora.core.dispatcher import Dispatcher
+            from agora.core.event_log import EventLog
+            from agora.core.triage_rules import TriageRuleManager
+
+            self.dispatcher = Dispatcher(
+                db=self.db,
+                event_log=EventLog(self.db),
+                bus=self.bus,
+                registry=self.registry,
+                dispatch_rules=DispatchRuleManager(self.db),
+                executions=self.executions,
+                triage_rules=TriageRuleManager(self.db),
+                orchestrator=self,
+                notifications=self.notification_manager,
+            )
+            try:
+                await self.dispatcher.start()
+                logger.info("Dispatcher started")
+            except Exception:
+                logger.exception("Failed to start dispatcher")
+                self.dispatcher = None
+
+        if self.dispatcher is not None:
+            await self.start_adapters(self.dispatcher)
+
+    async def start_adapters(self, dispatcher) -> None:
+        """Instantiate and start configured source adapters.
+
+        No-op when ``ENABLE_EVENT_SYSTEM`` is False. Safe to call
+        multiple times — the second call is a noop when an adapter
+        manager already exists.
+        """
+        from agora.core import config as _config
+        if not _config.ENABLE_EVENT_SYSTEM:
+            return
+        if self.adapter_manager is not None:
+            return
+
+        from agora.core.adapter_manager import AdapterManager
+        from agora.core.event_log import EventLog
+
+        self.adapter_manager = AdapterManager(
+            db=self.db,
+            event_log=EventLog(self.db),
+            dispatcher=dispatcher,
+            notifications=self.notification_manager,
+        )
+        try:
+            await self.adapter_manager.load_and_start()
+            logger.info("Adapter manager started")
+        except Exception:
+            logger.exception("Failed to start adapter manager")
 
     # -----------------------------------------------------------------
     # Sync delivery — the production mode
@@ -703,7 +935,8 @@ class Orchestrator:
         Called by the runtime before publishing. If the source agent
         is supervised:
         1. Publishes with PENDING_APPROVAL status
-        2. Notifies UI via on_approval_needed callback
+        2. Fans out through the notification subsystem (Phase 6) and
+           the legacy on_approval_needed callback
         3. Returns True (message was intercepted)
 
         If not supervised, returns False (proceed normally).
@@ -720,14 +953,117 @@ class Orchestrator:
             message.source_agent, message.target_agent, message.subject,
         )
 
-        # Notify UI
-        if self.on_approval_needed:
+        await self._handle_approval_needed(message)
+        return True
+
+    async def _handle_approval_needed(
+        self, message: BusMessage,
+    ) -> None:
+        """Approval fan-out: notification subsystem first, GUI callback
+        second.
+
+        When ENABLE_NOTIFICATIONS is off (or the manager otherwise
+        failed to construct) this reduces to the pre-Phase-6 behaviour
+        — only the legacy callback fires. When enabled, a
+        NotificationRequest is also created so Phase 6's operator
+        surfaces (Teams stub, digest generator, count bubble) can see
+        the approval. The legacy callback still fires unconditionally
+        so the existing GUI approval panel wakes up via its original
+        path — the notification's own on_new_notification hook also
+        wakes it, but both are idempotent because the panel reads
+        from ``bus.get_pending_approval()`` for the list.
+        """
+        if self.notification_manager is not None:
+            await self._create_approval_notification(message)
+
+        if self.on_approval_needed is not None:
             try:
                 self.on_approval_needed(message)
             except Exception:
                 logger.exception("on_approval_needed callback error")
 
-        return True
+    async def _create_approval_notification(
+        self, message: BusMessage,
+    ) -> None:
+        """Build and persist the approval NotificationRequest.
+
+        Per-agent urgency routing: the source agent's
+        ``notification.approval_urgency`` drives IMMEDIATE vs NORMAL;
+        agents without a ``notification:`` block use the default
+        (``NotificationRouting()``), which is NORMAL.
+        """
+        sender = self.registry.get(message.source_agent)
+        routing = (
+            sender.notification if sender is not None else None
+        ) or NotificationRouting()
+        urgency = (
+            NotificationUrgency.IMMEDIATE
+            if routing.approval_urgency == "immediate"
+            else NotificationUrgency.NORMAL
+        )
+        message_type = (
+            message.message_type.value
+            if hasattr(message.message_type, "value")
+            else str(message.message_type)
+        )
+        req = NotificationRequest(
+            type=NotificationType.APPROVAL,
+            urgency=urgency,
+            source=message.message_id,
+            message=(
+                f"{message.source_agent} → {message.target_agent}: "
+                f"{message.subject}"
+            ),
+            available_actions=[
+                "approve", "reject", "edit_and_approve",
+            ],
+            metadata={
+                "source_agent": message.source_agent,
+                "target_agent": message.target_agent,
+                "message_type": message_type,
+                "subject": message.subject,
+            },
+        )
+        try:
+            await self.notification_manager.create(req)
+        except Exception:
+            logger.exception(
+                "Failed to create approval notification for bus msg %s",
+                message.message_id[:8],
+            )
+
+    def _on_new_notification(self, req: NotificationRequest) -> None:
+        """Fan out a freshly-created notification to the right UI hook.
+
+        Approval notifications wake the existing approval panel via
+        the legacy ``on_approval_needed`` callback (the bus message is
+        already pending; we re-fetch so the panel sees the row it
+        already reads). Escalation notifications wake the Phase 6
+        EscalationPanel via ``on_escalation_needed`` when that panel
+        is wired in Prompt 4. Digest notifications do not wake
+        anything — the digest generator sweeps them on a schedule.
+        """
+        notif_type = (
+            req.type.value if hasattr(req.type, "value") else str(req.type)
+        )
+        if notif_type == NotificationType.APPROVAL.value:
+            # The approval panel reads from bus.get_pending_approval()
+            # — we don't need to pass the BusMessage here because the
+            # legacy callback already fired at the top of
+            # _handle_approval_needed. This branch is the wake-up hook
+            # for future Teams / count-bubble consumers.
+            return
+        if notif_type == NotificationType.ESCALATION.value:
+            if self.on_escalation_needed is not None:
+                try:
+                    self.on_escalation_needed(req)
+                except Exception:
+                    logger.exception(
+                        "on_escalation_needed callback error",
+                    )
+            return
+        # Digest: no wake-up. The digest generator (Phase 6 Prompt 5)
+        # polls notification_log on its own schedule.
 
     async def deliver_approved_message(self, message: BusMessage) -> str | None:
         """Deliver a message that has been approved by the human.
@@ -763,6 +1099,17 @@ class Orchestrator:
                 "tools": status["total_tools"],
             }
 
+        # Local task stats
+        try:
+            pending = await self.task_manager.get_pending_tasks(limit=100)
+            local_task_stats = {
+                "daemon_running": self.task_daemon._running,
+                "worker_running": self.task_worker._running,
+                "pending_tasks": len(pending),
+            }
+        except Exception:
+            local_task_stats = {"error": "unavailable"}
+
         return {
             "sync_mode": self.sync_mode,
             "active_runtimes": list(self._runtimes.keys()),
@@ -770,4 +1117,11 @@ class Orchestrator:
             "supervised_agents": list(self._supervised_agents),
             "bus_stats": bus_stats,
             "mcp": mcp_info,
+            "local_tasks": local_task_stats,
+            "tick_daemon": await self.tick_daemon.get_status() if self.tick_daemon else {"running": False},
+            "adapters": (
+                self.adapter_manager.get_status()
+                if self.adapter_manager is not None
+                else {}
+            ),
         }
