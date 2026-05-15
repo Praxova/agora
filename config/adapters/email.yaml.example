@@ -1,0 +1,56 @@
+# Example configuration for the EmailAdapter (Phase 4, Prompt 2).
+# Copy to email.yaml and edit; the loader reads every *.yaml file in
+# this directory and ignores anything that isn't .yaml / .yml.
+
+adapter_type: email
+
+# Operator-level toggle. Set to true to activate at startup, false to
+# keep this file on disk but not instantiate the adapter.
+enabled: false
+
+# The mailbox address. Used as:
+#   - EventEnvelope.source_instance on every ingested message.
+#   - The "mailbox" argument to the list_messages MCP tool.
+source_instance: "ceo@praxova.ai"
+
+# Per-instance feature flag env var. This instance loads only when
+# this variable equals "1", on top of the top-level
+# AGORA_ENABLE_EMAIL_ADAPTER=1 gate in config.py.
+feature_flag_env: "AGORA_ENABLE_EMAIL_ADAPTER"
+
+# Informational: the name of the schedule that drives this adapter.
+# Routing is actually done via the schedule payload's intended_agent
+# field, NOT this reference — see the "Required schedule" block below.
+poll_schedule_name: "email-poll-ceo"
+
+settings:
+  # Maximum number of messages pulled from the mailbox on a single poll
+  # cycle. Cap exists to prevent thundering-herd after a long downtime.
+  # Default is 20 in the adapter; override here if you need different.
+  max_messages_per_poll: 20
+
+# ---------------------------------------------------------------------
+# Required schedule
+# ---------------------------------------------------------------------
+#
+# The EmailAdapter is a pull-mode adapter: the dispatcher calls
+# EmailAdapter.poll() whenever it sees a scheduled event whose
+# intended_agent is "adapter:email". You MUST create a matching schedule
+# row for this to fire. Example (via `agora schedule add` or direct SQL):
+#
+#   name:             email-poll-ceo
+#   cron_expression:  every 5 minutes
+#   source_type:      schedule
+#   source_instance:  email-poll-ceo
+#   payload:          {"adapter": "email",
+#                      "instance": "ceo@praxova.ai",
+#                      "intended_agent": "adapter:email"}
+#
+# IMPORTANT: the payload must include `"intended_agent": "adapter:email"`.
+# The dispatcher reads intended_agent off the EventEnvelope to recognise
+# the adapter carve-out (Section 4.2); without it the fired event will
+# route through the normal rules path instead of reaching the adapter.
+#
+# Credentials, OAuth tokens, and the microsoft-mcp connection live in
+# the MCP manager's scope, not here. This file only declares *which*
+# mailbox to poll and *how often*.

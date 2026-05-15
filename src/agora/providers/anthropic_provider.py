@@ -151,20 +151,61 @@ class AnthropicProvider(LLMProvider):
         # Currently compatible — no translation needed
         return messages
 
+    def _build_system_param(
+        self,
+        system_prompt: str,
+        blocks: list[dict[str, Any]] | None,
+    ) -> str | list[dict[str, Any]]:
+        """Build the 'system' parameter for the Anthropic API.
+
+        When structured blocks with cache hints are available, returns
+        a list of content blocks with cache_control breakpoints on
+        static (cacheable) blocks. This enables Anthropic's prompt
+        caching — static content is cached server-side and only billed
+        at the cache read rate (~10% of input token cost).
+
+        When blocks are not available, returns the flat string.
+
+        Anthropic's cached system format:
+            [
+                {"type": "text", "text": "static...", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "dynamic..."}
+            ]
+        """
+        if not blocks or len(blocks) < 2:
+            # No blocks or single block — caching doesn't help
+            return system_prompt
+
+        result = []
+        for block in blocks:
+            entry: dict[str, Any] = {
+                "type": "text",
+                "text": block["text"],
+            }
+            if block.get("cacheable", False):
+                entry["cache_control"] = {"type": "ephemeral"}
+            result.append(entry)
+
+        return result
+
     async def send_message(
         self,
         messages: list[dict[str, Any]],
         system_prompt: str,
         tools: list[ToolDefinition] | None = None,
+        system_prompt_blocks: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Send a message and stream the response.
 
         Uses Anthropic's streaming API to return token-by-token responses.
+        When system_prompt_blocks are provided, applies cache_control
+        breakpoints to static blocks for prompt caching cost savings.
 
         Args:
             messages: Conversation history in Agora's format.
-            system_prompt: The assembled system prompt.
+            system_prompt: The assembled system prompt (flat string fallback).
             tools: Available tools (None if agent doesn't use tools).
+            system_prompt_blocks: Structured blocks with cache hints.
 
         Yields:
             StreamEvent objects in sequence:
@@ -184,7 +225,7 @@ class AnthropicProvider(LLMProvider):
         kwargs: dict[str, Any] = {
             "model": self.config.model,
             "max_tokens": self.config.max_tokens,
-            "system": system_prompt,
+            "system": self._build_system_param(system_prompt, system_prompt_blocks),
             "messages": api_messages,
         }
         if api_tools:
@@ -239,6 +280,7 @@ class AnthropicProvider(LLMProvider):
         messages: list[dict[str, Any]],
         system_prompt: str,
         tools: list[ToolDefinition] | None = None,
+        system_prompt_blocks: list[dict[str, Any]] | None = None,
     ) -> tuple[str, list[StreamEvent], TokenUsage | None]:
         """Send a message and wait for the complete response.
 
@@ -264,7 +306,7 @@ class AnthropicProvider(LLMProvider):
         kwargs: dict[str, Any] = {
             "model": self.config.model,
             "max_tokens": self.config.max_tokens,
-            "system": system_prompt,
+            "system": self._build_system_param(system_prompt, system_prompt_blocks),
             "messages": api_messages,
         }
         if api_tools:

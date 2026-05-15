@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -382,6 +383,16 @@ class ChatWidget(QWidget):
         self._clear_btn.clicked.connect(self._on_clear_clicked)
         header_layout.addWidget(self._clear_btn)
 
+        # Compact button
+        self._compact_btn = QPushButton("📦 Compact")
+        self._compact_btn.setFixedHeight(28)
+        self._compact_btn.setFont(QFont("Sans", 9))
+        self._compact_btn.setToolTip(
+            "Compact conversation — summarize history to free context space"
+        )
+        self._compact_btn.clicked.connect(self._on_compact_clicked)
+        header_layout.addWidget(self._compact_btn)
+
         # TTS auto-read toggle
         self._tts_btn = QPushButton("🔇 TTS")
         self._tts_btn.setFixedHeight(28)
@@ -403,6 +414,20 @@ class ChatWidget(QWidget):
         header.setStyleSheet("background-color: palette(dark);")
         layout.addWidget(header)
         layout.addWidget(self._provider_warning)
+
+        # -- Context usage bar (compaction) --------------------------------
+        self._context_bar = QProgressBar()
+        self._context_bar.setFixedHeight(4)
+        self._context_bar.setTextVisible(False)
+        self._context_bar.setRange(0, 100)
+        self._context_bar.setValue(0)
+        self._context_bar.setStyleSheet(
+            "QProgressBar { background-color: palette(dark); border: none; }"
+            "QProgressBar::chunk { background-color: #10b981; }"  # green
+        )
+        self._context_bar.setToolTip("Context window usage: 0%")
+        self._context_bar.setVisible(False)  # Hidden until first update
+        layout.addWidget(self._context_bar)
 
         # -- Message scroll area -------------------------------------------
         self._scroll_area = QScrollArea()
@@ -628,6 +653,39 @@ class ChatWidget(QWidget):
         else:
             self._msg_count_label.setText("")
 
+    def _update_context_bar(self) -> None:
+        """Update the context usage progress bar."""
+        if not self._runtime or not self._runtime._history:
+            self._context_bar.setVisible(False)
+            return
+
+        try:
+            usage = self._runtime.get_context_usage()
+        except Exception:
+            self._context_bar.setVisible(False)
+            return
+
+        pct = min(100, int(usage["usage_pct"]))
+        self._context_bar.setValue(pct)
+        self._context_bar.setToolTip(
+            f"Context: ~{usage['message_tokens']:,} / "
+            f"{usage['context_window']:,} tokens ({pct}%)"
+        )
+
+        # Color by usage level
+        if pct >= 85:
+            color = "#ef4444"  # red — at/over auto-compact threshold
+        elif pct >= 60:
+            color = "#f59e0b"  # amber — getting full
+        else:
+            color = "#10b981"  # green — healthy
+
+        self._context_bar.setStyleSheet(
+            "QProgressBar { background-color: palette(dark); border: none; }"
+            f"QProgressBar::chunk {{ background-color: {color}; }}"
+        )
+        self._context_bar.setVisible(True)
+
     # -----------------------------------------------------------------
     # Provider health (V2)
     # -----------------------------------------------------------------
@@ -743,6 +801,105 @@ class ChatWidget(QWidget):
                 widget.deleteLater()
 
         self._update_msg_count()
+        self._update_context_bar()
+
+    # -----------------------------------------------------------------
+    # Compaction
+    # -----------------------------------------------------------------
+
+    def _on_compact_clicked(self) -> None:
+        """Handle the Compact button — confirm then compact."""
+        if self._runtime is None or len(self._runtime._history) < 4:
+            QMessageBox.information(
+                self, "Compact",
+                "Not enough messages to compact (need at least 4).",
+            )
+            return
+
+        usage = self._runtime.get_context_usage()
+        reply = QMessageBox.question(
+            self,
+            "Compact Conversation",
+            f"Summarize {usage['message_count']} messages "
+            f"(~{usage['message_tokens']:,} tokens) into a compact summary?\n\n"
+            "The full history will be replaced with a structured summary. "
+            "This uses one API call.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            asyncio.ensure_future(self._do_compact())
+
+    async def _do_compact(self) -> None:
+        """Run compaction and update the UI."""
+        if self._runtime is None:
+            return
+
+        from agora.core.compaction import compact_conversation
+
+        # Show progress
+        self._compact_btn.setEnabled(False)
+        self._compact_btn.setText("⏳ Compacting…")
+
+        # Add a system message to the chat
+        self._add_system_bubble("Compacting conversation history…")
+
+        try:
+            result = await compact_conversation(self._runtime)
+        except Exception as e:
+            logger.exception("Compaction failed")
+            self._add_system_bubble(f"Compaction failed: {e}")
+            return
+        finally:
+            self._compact_btn.setEnabled(True)
+            self._compact_btn.setText("📦 Compact")
+
+        if result.success:
+            reduction = (
+                (1 - result.post_compact_tokens / max(result.pre_compact_tokens, 1))
+                * 100
+            )
+            self._add_system_bubble(
+                f"✓ Compacted: {result.pre_compact_tokens:,} → "
+                f"{result.post_compact_tokens:,} tokens "
+                f"({reduction:.0f}% reduction)"
+            )
+            # Rebuild the message display from the new history
+            self._clear_message_bubbles()
+            # Re-display the compacted history
+            for turn in self._runtime._history:
+                content = turn["content"]
+                role = turn["role"]
+                if isinstance(content, str):
+                    self._add_message_bubble(role, content)
+        else:
+            self._add_system_bubble(f"Compaction failed: {result.error}")
+
+        self._update_msg_count()
+        self._update_context_bar()
+
+    def _add_system_bubble(self, text: str) -> None:
+        """Add a system/info message bubble to the chat display."""
+        label = QLabel(text)
+        label.setWordWrap(True)
+        label.setStyleSheet(
+            "background-color: #1e293b; color: #94a3b8; "
+            "border-radius: 8px; padding: 8px 12px; "
+            "font-size: 11px; font-style: italic;"
+        )
+        # Insert before the stretch at the end
+        count = self._messages_layout.count()
+        self._messages_layout.insertWidget(max(0, count - 1), label)
+        self._scroll_to_bottom()
+
+    def _clear_message_bubbles(self) -> None:
+        """Remove all message bubbles from the UI (keeps the layout stretch)."""
+        while self._messages_layout.count() > 1:
+            item = self._messages_layout.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.setParent(None)
+                widget.deleteLater()
 
     # -----------------------------------------------------------------
     # Runtime lifecycle (lazy)
@@ -916,6 +1073,7 @@ class ChatWidget(QWidget):
             self._scroll_to_bottom()
 
         self._update_msg_count()
+        self._update_context_bar()
 
     # -----------------------------------------------------------------
     # Send message
@@ -1005,6 +1163,7 @@ class ChatWidget(QWidget):
             self._send_btn.setText("Send")
             self._input.setFocus()
             self._update_msg_count()
+            self._update_context_bar()
 
     # -----------------------------------------------------------------
     # Voice: push-to-talk and TTS

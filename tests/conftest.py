@@ -85,6 +85,7 @@ class MockProvider(LLMProvider):
         messages: list[dict[str, Any]],
         system_prompt: str,
         tools: list[ToolDefinition] | None = None,
+        system_prompt_blocks: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Stream a mock response."""
         if self.should_fail:
@@ -122,6 +123,7 @@ class MockProvider(LLMProvider):
         messages: list[dict[str, Any]],
         system_prompt: str,
         tools: list[ToolDefinition] | None = None,
+        system_prompt_blocks: list[dict[str, Any]] | None = None,
     ) -> tuple[str, list[StreamEvent], TokenUsage | None]:
         """Send a blocking mock response."""
         text_parts: list[str] = []

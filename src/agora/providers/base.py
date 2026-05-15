@@ -150,6 +150,7 @@ class LLMProvider(abc.ABC):
         messages: list[dict[str, Any]],
         system_prompt: str,
         tools: list[ToolDefinition] | None = None,
+        system_prompt_blocks: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Send a conversation and stream the response.
 
@@ -170,6 +171,11 @@ class LLMProvider(abc.ABC):
                   these to its native tool calling format (or falls back
                   to prompt-based tool injection if tools aren't natively
                   supported).
+            system_prompt_blocks: Optional structured blocks with cache hints.
+                  Format: [{"text": "...", "cacheable": True/False}, ...]
+                  Providers that support prompt caching (Anthropic) use these
+                  to set cache_control breakpoints. Other providers ignore
+                  this and use the flat system_prompt string.
 
         Yields:
             StreamEvent objects in the following order:
@@ -191,6 +197,7 @@ class LLMProvider(abc.ABC):
         messages: list[dict[str, Any]],
         system_prompt: str,
         tools: list[ToolDefinition] | None = None,
+        system_prompt_blocks: list[dict[str, Any]] | None = None,
     ) -> tuple[str, list[StreamEvent], TokenUsage | None]:
         """Non-streaming variant for one-shot / sync delivery calls.
 

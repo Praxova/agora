@@ -21,11 +21,17 @@ from typing import Any
 
 import anthropic
 
+from agora.core.agent_executions import AgentExecutionManager
 from agora.core.attachments import Attachment, AttachmentManager
 
 from agora.core.bus import MessageBus
 from agora.core.database import Database
-from agora.core.models import AgentConfig, BusMessage, MessageType
+from agora.core.models import (
+    AgentConfig,
+    AgentExecutionStatus,
+    BusMessage,
+    MessageType,
+)
 from agora.core.registry import AgentRegistry
 from agora.core.workspace import WorkspaceManager
 from agora.mcp.manager import MCPManager
@@ -37,6 +43,13 @@ from agora.providers.base import (
     ToolDefinition,
 )
 from agora.providers.factory import create_provider
+from agora.core.compaction import (
+    auto_compact_if_needed,
+    clear_tool_results,
+    compact_conversation,
+    estimate_message_tokens,
+    CompactionResult,
+)
 
 # Guarded import: avoids circular import issues in certain test configurations.
 # UsageTracker and estimate_cost are stable — this guard is intentional, not provisional.
@@ -47,6 +60,38 @@ except ImportError:
     estimate_cost = None  # type: ignore
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Per-wake-up budget defaults (Section 4.5)
+# ---------------------------------------------------------------------------
+# Soft warnings are explicitly out of scope in Phase 3; only the hard
+# limits enforced between tool calls live here. daily_cost_usd is consulted
+# by the Dispatcher (Phase 3 Prompt 4) from the same execution_budgets
+# object, not by the runtime.
+
+_DEFAULT_WAKE_UP_TIME_HARD_SECONDS = 600       # 10 minutes
+_DEFAULT_WAKE_UP_COST_USD = 1.00
+
+
+def _resolve_hard_budgets(agent_config) -> tuple[int, float]:
+    """Return (hard_seconds, hard_cost_usd) for this agent.
+
+    Defensive lookup: AgentConfig may or may not have an
+    ``execution_budgets`` attribute depending on whether Phase 3 Prompt 5
+    has landed. Missing or None → Section 4.5 defaults.
+    """
+    budgets = getattr(agent_config, "execution_budgets", None)
+    if budgets is None:
+        return _DEFAULT_WAKE_UP_TIME_HARD_SECONDS, _DEFAULT_WAKE_UP_COST_USD
+    hard_s = getattr(
+        budgets, "wake_up_time_hard_seconds",
+        _DEFAULT_WAKE_UP_TIME_HARD_SECONDS,
+    )
+    hard_cost = getattr(
+        budgets, "wake_up_cost_usd", _DEFAULT_WAKE_UP_COST_USD,
+    )
+    return int(hard_s), float(hard_cost)
 
 
 # ---------------------------------------------------------------------------
@@ -121,6 +166,78 @@ BUS_SEND_TOOL = {
 # Legacy Anthropic-format list (kept for backward compat with tests)
 AGENT_TOOLS = [BUS_SEND_TOOL]
 
+# --- Local task delegation tool (KAIROS-inspired fire-and-forget) ---
+
+DELEGATE_LOCAL_TASK_TOOL = {
+    "name": "delegate_local_task",
+    "description": (
+        "Delegate a task to the local LLM for background processing. "
+        "This returns immediately — you will receive the result as a "
+        "bus notification when the local LLM finishes. Use this for "
+        "tasks that don't need cloud-grade reasoning: summarization, "
+        "code review, data extraction, formatting, translation, etc. "
+        "Do NOT wait or poll for the result — continue with other work."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "prompt": {
+                "type": "string",
+                "description": "The task description / prompt for the local LLM",
+            },
+            "task_type": {
+                "type": "string",
+                "description": (
+                    "Category hint: 'summarize', 'review', 'extract', "
+                    "'format', 'translate', 'general'"
+                ),
+                "default": "general",
+            },
+            "context": {
+                "type": "string",
+                "description": "Optional additional context (code, docs, data)",
+                "default": "",
+            },
+        },
+        "required": ["prompt"],
+    },
+}
+
+DELEGATE_LOCAL_TASK_TOOL_DEF = ToolDefinition(
+    name=DELEGATE_LOCAL_TASK_TOOL["name"],
+    description=DELEGATE_LOCAL_TASK_TOOL["description"],
+    parameters=DELEGATE_LOCAL_TASK_TOOL["input_schema"],
+)
+
+# --- Retrieve raw output / artifacts from a completed local task ---
+
+GET_LOCAL_TASK_RESULT_TOOL = {
+    "name": "get_local_task_result",
+    "description": (
+        "Retrieve the FULL raw output from a completed local LLM task. "
+        "Use this when you received a consolidated summary via bus notification "
+        "but need the complete, unedited output — for example, to use a "
+        "generated artifact, review the full code, or inspect raw data. "
+        "Accepts the task_id from the bus notification metadata."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "task_id": {
+                "type": "string",
+                "description": "The local task ID (from bus notification metadata 'local_task_id')",
+            },
+        },
+        "required": ["task_id"],
+    },
+}
+
+GET_LOCAL_TASK_RESULT_TOOL_DEF = ToolDefinition(
+    name=GET_LOCAL_TASK_RESULT_TOOL["name"],
+    description=GET_LOCAL_TASK_RESULT_TOOL["description"],
+    parameters=GET_LOCAL_TASK_RESULT_TOOL["input_schema"],
+)
+
 # Provider-agnostic ToolDefinition (used by the provider abstraction)
 BUS_SEND_TOOL_DEF = ToolDefinition(
     name=BUS_SEND_TOOL["name"],
@@ -176,7 +293,17 @@ class AgentRuntime:
         usage_tracker: UsageTracker | None = None,
         attachment_manager: AttachmentManager | None = None,
         voice_mode: bool = False,
+        task_manager=None,  # LocalTaskManager — optional, enables delegate_local_task tool
+        executions: AgentExecutionManager | None = None,
     ):
+        """Construct an agent runtime.
+
+        The ``executions`` parameter is the AgentExecutionManager that brackets
+        every ``send_message`` / ``send_message_streaming`` call with a row in
+        the ``agent_executions`` table. Production wiring (orchestrator) passes
+        it. Tests that construct AgentRuntime directly may omit it; when
+        absent, the runtime still functions but does not write execution rows.
+        """
         self.config = agent_config
         self.db = db
         self.registry = registry
@@ -188,6 +315,8 @@ class AgentRuntime:
         self.usage_tracker = usage_tracker
         self.attachment_manager = attachment_manager
         self.voice_mode = voice_mode
+        self.task_manager = task_manager
+        self._executions = executions
         self.on_tool_call: Callable[[str, dict], None] | None = None
         self._history: list[dict[str, Any]] = []
 
@@ -224,6 +353,27 @@ class AgentRuntime:
             await self.provider.connect()
             self._provider_connected = True
 
+    async def _usage_cost_snapshot(self) -> float:
+        """Cumulative cost_usd billed to this agent, per UsageTracker.
+
+        Returns 0.0 when the tracker is absent. Used by the wake-up
+        bracketing path to compute per-execution cost deltas and to
+        gate on the hard cost budget between tool calls.
+        """
+        if self.usage_tracker is None:
+            return 0.0
+        try:
+            return float(
+                await self.usage_tracker.get_agent_cost(self.config.agent_id)
+            )
+        except Exception:
+            # Never let an accounting query break the agent loop.
+            logger.debug(
+                "_usage_cost_snapshot: get_agent_cost failed",
+                exc_info=True,
+            )
+            return 0.0
+
     # -----------------------------------------------------------------
     # System prompt assembly
     # -----------------------------------------------------------------
@@ -234,37 +384,73 @@ class AgentRuntime:
         Combines:
         1. The agent's base system prompt (from YAML config)
         2. Custom instructions + injected context files (from workspace)
-        3. The agent registry (so it knows who else exists)
-        4. Any pending bus messages (delivered at conversation start)
-        """
-        parts = [self.config.system_prompt.strip()]
+        3. Voice mode instructions (when TTS active)
+        4. The agent registry (so it knows who else exists)
+        5. Any pending bus messages (delivered at conversation start)
 
-        # Inject workspace context (instructions + files)
+        For cache-aware providers (Anthropic), use assemble_system_prompt_blocks()
+        instead — it separates static (cacheable) from dynamic content.
+        """
+        blocks = await self.assemble_system_prompt_blocks()
+        return "\n\n---\n\n".join(b["text"] for b in blocks)
+
+    async def assemble_system_prompt_blocks(self) -> list[dict[str, Any]]:
+        """Build the system prompt as structured blocks with cache hints.
+
+        Returns a list of dicts, each with:
+            - "text": str — the prompt content
+            - "cacheable": bool — True for static content, False for dynamic
+
+        Anthropic's prompt caching uses cache_control breakpoints in the
+        system content. By marking static blocks (base prompt, registry,
+        workspace) as cacheable, the API reuses cached KV pairs across
+        calls. Only dynamic blocks (pending bus messages) are recomputed.
+
+        Inspired by Claude Code's SYSTEM_PROMPT_DYNAMIC_BOUNDARY pattern.
+        """
+        static_parts: list[str] = []
+
+        # 1. Base system prompt (from YAML config) — STATIC
+        static_parts.append(self.config.system_prompt.strip())
+
+        # 2. Workspace context (instructions + files) — SEMI-STATIC
         if self.workspace:
             workspace_prompt = await self.workspace.build_context_prompt(
                 self.config.agent_id
             )
             if workspace_prompt.strip():
-                parts.append(workspace_prompt)
+                static_parts.append(workspace_prompt)
 
-        # Inject voice mode instructions when TTS is active
+        # 3. Voice mode instructions — STATIC when active
         if self.voice_mode:
-            parts.append(VOICE_MODE_INSTRUCTIONS)
+            static_parts.append(VOICE_MODE_INSTRUCTIONS)
 
-        # Inject registry
+        # 4. Agent registry — STATIC (changes only when agents added/removed)
         registry_prompt = self.registry.build_registry_prompt()
         if registry_prompt.strip():
-            parts.append(registry_prompt)
+            static_parts.append(registry_prompt)
 
-        # Inject pending bus messages
+        blocks: list[dict[str, Any]] = []
+
+        # Combine all static parts into one cacheable block
+        if static_parts:
+            blocks.append({
+                "text": "\n\n---\n\n".join(static_parts),
+                "cacheable": True,
+            })
+
+        # 5. Pending bus messages — DYNAMIC (changes every call)
         pending = await self.bus.get_pending(self.config.agent_id)
         if pending:
-            parts.append(self._format_pending_messages(pending))
+            blocks.append({
+                "text": self._format_pending_messages(pending),
+                "cacheable": False,
+            })
             # Mark them as delivered
             for msg in pending:
                 await self.bus.mark_delivered(msg.message_id)
 
-        return "\n\n---\n\n".join(parts)
+        return blocks
 
     def _format_pending_messages(self, messages: list[BusMessage]) -> str:
         """Format pending bus messages for injection into the system prompt."""
@@ -395,6 +581,37 @@ class AgentRuntime:
         logger.info("Cleared %d history messages for %s", count, self.config.agent_id)
         return count
 
+    async def compact(
+        self,
+        custom_instructions: str | None = None,
+    ) -> CompactionResult:
+        """Manually compact this agent's conversation history.
+
+        Sends the full conversation to the LLM for structured summarization,
+        then replaces the history with the compact summary.
+        """
+        return await compact_conversation(
+            self,
+            custom_instructions=custom_instructions,
+            suppress_followup=False,
+        )
+
+    def get_context_usage(self) -> dict:
+        """Return current context window usage estimates.
+
+        Useful for UI status display and deciding when to compact.
+        """
+        from agora.core.config import COMPACT_CONTEXT_WINDOW, COMPACT_AUTO_THRESHOLD
+        msg_tokens = estimate_message_tokens(self._history)
+        limit = int(COMPACT_CONTEXT_WINDOW * COMPACT_AUTO_THRESHOLD)
+        return {
+            "message_tokens": msg_tokens,
+            "message_count": len(self._history),
+            "auto_compact_limit": limit,
+            "context_window": COMPACT_CONTEXT_WINDOW,
+            "usage_pct": round(msg_tokens / COMPACT_CONTEXT_WINDOW * 100, 1),
+        }
+
     # -----------------------------------------------------------------
     # Tool assembly
     # -----------------------------------------------------------------
@@ -403,10 +620,17 @@ class AgentRuntime:
         """Combine bus tools with MCP tools as ToolDefinition objects.
 
         Bus tools (send_bus_message) are always included.
+        Local task delegation tool is included when a task_manager is attached.
         MCP tools are converted from Anthropic format to ToolDefinition
         and added if an MCPManager is attached and started.
         """
         tools = list(AGENT_TOOL_DEFS)  # Always include bus tools
+
+        # Add local task delegation tools if task_manager is available
+        if self.task_manager is not None:
+            tools.append(DELEGATE_LOCAL_TASK_TOOL_DEF)
+            tools.append(GET_LOCAL_TASK_RESULT_TOOL_DEF)
+
         if self.mcp_manager and self.mcp_manager.is_started:
             for mcp_tool in self.mcp_manager.get_anthropic_tools():
                 tools.append(ToolDefinition(
@@ -512,6 +736,12 @@ class AgentRuntime:
         if tool_name == "send_bus_message":
             return await self._tool_send_bus_message(tool_input)
 
+        if tool_name == "delegate_local_task":
+            return await self._tool_delegate_local_task(tool_input)
+
+        if tool_name == "get_local_task_result":
+            return await self._tool_get_local_task_result(tool_input)
+
         # Try MCP manager
         if self.mcp_manager and self.mcp_manager.has_tool(tool_name):
             try:
@@ -595,6 +825,84 @@ class AgentRuntime:
 
         return result
 
+    async def _tool_delegate_local_task(self, input_data: dict) -> str:
+        """Handle the delegate_local_task tool call (fire-and-forget)."""
+        if self.task_manager is None:
+            return "Error: Local task delegation is not available (no task manager configured)."
+
+        prompt = input_data.get("prompt", "")
+        task_type = input_data.get("task_type", "general")
+        context = input_data.get("context", "")
+
+        if not prompt.strip():
+            return "Error: 'prompt' is required and cannot be empty."
+
+        try:
+            task = await self.task_manager.create_task(
+                requesting_agent=self.config.agent_id,
+                prompt=prompt,
+                task_type=task_type,
+                context=context,
+            )
+            return (
+                f"Task delegated to local LLM (fire-and-forget).\n"
+                f"  Task ID: {task.task_id[:8]}...\n"
+                f"  Type: {task_type}\n"
+                f"  Status: pending\n\n"
+                f"You will receive the result as a bus notification when "
+                f"the local LLM finishes. Do NOT poll or wait — continue "
+                f"with other work."
+            )
+        except Exception as e:
+            logger.error("Failed to create local task: %s", e)
+            return f"Error delegating task: {e}"
+
+    async def _tool_get_local_task_result(self, input_data: dict) -> str:
+        """Retrieve the full raw output from a completed local task."""
+        if self.task_manager is None:
+            return "Error: Local task system is not available."
+
+        task_id = input_data.get("task_id", "").strip()
+        if not task_id:
+            return "Error: 'task_id' is required."
+
+        try:
+            task = await self.task_manager.get_task(task_id)
+            if task is None:
+                return f"Error: No task found with ID '{task_id}'."
+
+            status_line = f"Status: {task.status.value}"
+            if task.status.value == "failed":
+                return (
+                    f"Task {task_id[:8]} failed.\n"
+                    f"  Error: {task.error}\n"
+                    f"  {status_line}"
+                )
+            if task.status.value == "pending":
+                return (
+                    f"Task {task_id[:8]} is still pending — "
+                    f"the local LLM has not started it yet."
+                )
+            if task.status.value == "running":
+                return (
+                    f"Task {task_id[:8]} is still running — "
+                    f"result not available yet."
+                )
+
+            # Completed or delivered — return full raw output
+            return (
+                f"Full raw output from local task {task_id[:8]}:\n"
+                f"  Model: {task.model}\n"
+                f"  Type: {task.task_type}\n"
+                f"  {status_line}\n\n"
+                f"--- RAW OUTPUT ---\n"
+                f"{task.result}\n"
+                f"--- END ---"
+            )
+        except Exception as e:
+            logger.error("Failed to retrieve local task: %s", e)
+            return f"Error retrieving task: {e}"
+
     # -----------------------------------------------------------------
     # Core send/receive — blocking mode
     # -----------------------------------------------------------------
@@ -603,6 +911,8 @@ class AgentRuntime:
         self,
         user_input: str,
         attachments: list[Attachment] | None = None,
+        triggering_event_id: str | None = None,
+        ephemeral: bool = False,
     ) -> str:
         """Send a user message and get the agent's response (blocking).
 
@@ -616,65 +926,167 @@ class AgentRuntime:
         Args:
             user_input: The text message from the user.
             attachments: Optional file attachments to include.
+            triggering_event_id: Optional event_id that triggered this
+                wake-up. Null for GUI/CLI activations; set by the
+                Dispatcher (Phase 3 Prompt 4) when routing an event.
+                Persisted on the AgentExecution row.
+            ephemeral: When True, suppresses writes to the conversations
+                table (see "Ephemeral wake-ups" below).
 
         Returns the agent's final text response.
+
+        Wake-up bracketing (Phase 3): when an AgentExecutionManager was
+        injected at construction time, this call opens an AgentExecution
+        row on entry and closes it in a finally block with the final
+        status and cost_incurred (the delta of UsageTracker between
+        start and end). Between tool-use iterations, hard time and hard
+        cost budgets are enforced — exceeding either ends the loop early
+        with status=timeout or status=cost_exceeded.
+
+        Ephemeral wake-ups (Phase 5): when ephemeral=True, the runtime
+        does not write the user turn or the assistant turn to the
+        conversations table. The agent_executions row is still opened
+        at the top and closed in the finally block — observability,
+        MAX_ACTIVE serialization, and per-wake-up cost accounting all
+        continue to apply. This flag is for throwaway wake-ups like
+        triage classifications where the conversation history is not
+        the durable artifact; the decision itself is recorded
+        separately (e.g. via a bus message).
         """
         await self._ensure_provider()
 
-        # Save user turn (with attachments if provided)
-        await self.save_turn("user", user_input, attachments=attachments)
-
-        # Build messages for API call
-        system_prompt = await self.assemble_system_prompt()
-        messages = list(self._history)
-        api_messages = self._prepare_messages_for_api(messages)
-        tools = self._get_all_tools()
-
-        # Tool-use loop
-        max_tool_rounds = self.config.max_tool_rounds
-        rounds = 0
-
-        while rounds < max_tool_rounds:
-            rounds += 1
-
-            # Warn the agent 2 rounds before the limit
-            if rounds == max_tool_rounds - 1:
-                api_messages.append({
-                    "role": "user",
-                    "content": (
-                        "[SYSTEM: You have 1 tool-use round remaining. "
-                        "Wrap up your current task and provide a final response. "
-                        "If work remains, summarize what's done and what still needs "
-                        "to be completed so the user can continue in a follow-up.]"
-                    ),
-                })
-
-            logger.debug(
-                "API call round %d/%d for %s (%d messages)",
-                rounds, max_tool_rounds, self.config.agent_id, len(api_messages),
+        # Wake-up bracket setup
+        hard_s, hard_cost = _resolve_hard_budgets(self.config)
+        started_at = datetime.now(UTC)
+        cost_at_start = await self._usage_cost_snapshot()
+        execution = None
+        if self._executions is not None:
+            execution = await self._executions.record_start(
+                agent_id=self.config.agent_id,
+                triggering_event_id=triggering_event_id,
             )
 
-            # Call provider (blocking mode)
-            final_text, tool_events, usage = await self.provider.send_message_blocking(
-                messages=api_messages,
-                system_prompt=system_prompt,
-                tools=tools,
+        final_status = AgentExecutionStatus.COMPLETED
+        try:
+            # Save user turn (with attachments if provided) — skipped
+            # for ephemeral wake-ups.
+            if not ephemeral:
+                await self.save_turn(
+                    "user", user_input, attachments=attachments,
+                )
+
+            # Auto-compact if context window is getting full
+            compact_result = await auto_compact_if_needed(self)
+            if compact_result and compact_result.success:
+                logger.info(
+                    "Auto-compacted %s before API call (%d→%d tokens)",
+                    self.config.agent_id,
+                    compact_result.pre_compact_tokens,
+                    compact_result.post_compact_tokens,
+                )
+
+            # Build messages for API call (with cache-aware system prompt)
+            system_prompt_blocks = await self.assemble_system_prompt_blocks()
+            system_prompt = "\n\n---\n\n".join(b["text"] for b in system_prompt_blocks)
+            messages = list(self._history)
+            api_messages = self._prepare_messages_for_api(messages)
+            tools = self._get_all_tools()
+
+            # Tool-use loop
+            max_tool_rounds = self.config.max_tool_rounds
+            rounds = 0
+            final_text = ""
+            budget_exit = False
+
+            while rounds < max_tool_rounds:
+                # Hard-budget checks between tool calls (Section 6.2).
+                # Placed at the TOP of the loop so they gate the NEXT API
+                # call, never mid-API-call.
+                elapsed = (datetime.now(UTC) - started_at).total_seconds()
+                if elapsed > hard_s:
+                    final_status = AgentExecutionStatus.TIMEOUT
+                    budget_exit = True
+                    break
+                cost_delta = await self._usage_cost_snapshot() - cost_at_start
+                if cost_delta > hard_cost:
+                    final_status = AgentExecutionStatus.COST_EXCEEDED
+                    budget_exit = True
+                    break
+
+                rounds += 1
+
+                # Warn the agent 2 rounds before the limit
+                if rounds == max_tool_rounds - 1:
+                    api_messages.append({
+                        "role": "user",
+                        "content": (
+                            "[SYSTEM: You have 1 tool-use round remaining. "
+                            "Wrap up your current task and provide a final response. "
+                            "If work remains, summarize what's done and what still needs "
+                            "to be completed so the user can continue in a follow-up.]"
+                        ),
+                    })
+
+                logger.debug(
+                    "API call round %d/%d for %s (%d messages)",
+                    rounds, max_tool_rounds, self.config.agent_id, len(api_messages),
+                )
+
+                # Call provider (blocking mode — pass blocks for prompt caching)
+                final_text, tool_events, usage = await self.provider.send_message_blocking(
+                    messages=api_messages,
+                    system_prompt=system_prompt,
+                    tools=tools,
+                    system_prompt_blocks=system_prompt_blocks,
+                )
+
+                if tool_events:
+                    # Tool-use round: build content blocks, execute tools, loop
+                    assistant_content = self._build_assistant_content(final_text, tool_events)
+                    api_messages.append({"role": "assistant", "content": assistant_content})
+                    tool_results = await self._run_tools(tool_events)
+                    api_messages.append({"role": "user", "content": tool_results})
+                    continue
+                else:
+                    # Final text response — skipped for ephemeral wake-ups.
+                    if not ephemeral:
+                        await self.save_turn("assistant", final_text)
+                    self._log_usage(usage)
+                    return final_text
+
+            if budget_exit:
+                # Persist whatever the agent last said as the assistant turn
+                # so the conversation state stays consistent (Section 6.5).
+                # Skipped for ephemeral wake-ups.
+                if final_text and not ephemeral:
+                    await self.save_turn("assistant", final_text)
+                label = (
+                    "time budget"
+                    if final_status == AgentExecutionStatus.TIMEOUT
+                    else "cost budget"
+                )
+                return final_text or (
+                    f"[Wake-up ended early: {label} exceeded. "
+                    "Partial progress above (if any) is preserved.]"
+                )
+
+            return (
+                f"[Error: Agent exceeded maximum tool-use rounds ({max_tool_rounds}). "
+                "This is a safety limit — you can increase it in agent settings.]"
             )
-
-            if tool_events:
-                # Tool-use round: build content blocks, execute tools, loop
-                assistant_content = self._build_assistant_content(final_text, tool_events)
-                api_messages.append({"role": "assistant", "content": assistant_content})
-                tool_results = await self._run_tools(tool_events)
-                api_messages.append({"role": "user", "content": tool_results})
-                continue
-            else:
-                # Final text response
-                await self.save_turn("assistant", final_text)
-                self._log_usage(usage)
-                return final_text
-
-        return f"[Error: Agent exceeded maximum tool-use rounds ({max_tool_rounds}). This is a safety limit — you can increase it in agent settings.]"
+        except Exception:
+            final_status = AgentExecutionStatus.FAILED
+            raise
+        finally:
+            if execution is not None and self._executions is not None:
+                cost_incurred = max(
+                    (await self._usage_cost_snapshot()) - cost_at_start, 0.0,
+                )
+                await self._executions.record_end(
+                    execution.execution_id,
+                    final_status,
+                    cost_incurred=cost_incurred,
+                )
 
     # -----------------------------------------------------------------
     # Core send/receive — streaming mode
@@ -684,6 +1096,8 @@ class AgentRuntime:
         self,
         user_input: str,
         attachments: list[Attachment] | None = None,
+        triggering_event_id: str | None = None,
+        ephemeral: bool = False,
     ) -> AsyncGenerator[str, None]:
         """Send a user message with true token-by-token streaming.
 
@@ -696,8 +1110,26 @@ class AgentRuntime:
         Args:
             user_input: The text message from the user.
             attachments: Optional file attachments to include.
+            triggering_event_id: Optional event_id that triggered this
+                wake-up; persisted on the AgentExecution row.
+            ephemeral: When True, suppresses writes to the conversations
+                table (see "Ephemeral wake-ups" below).
 
         Yields individual text deltas as the provider produces them.
+
+        Wake-up bracketing: see send_message docstring. The streaming
+        variant's finally block fires whether the consumer iterates to
+        completion, breaks early, or raises during iteration.
+
+        Ephemeral wake-ups (Phase 5): when ephemeral=True, the runtime
+        does not write the user turn or the assistant turn to the
+        conversations table. The agent_executions row is still opened
+        at the top and closed in the finally block — observability,
+        MAX_ACTIVE serialization, and per-wake-up cost accounting all
+        continue to apply. This flag is for throwaway wake-ups like
+        triage classifications where the conversation history is not
+        the durable artifact; the decision itself is recorded
+        separately (e.g. via a bus message).
 
         Usage:
             async for chunk in runtime.send_message_streaming("Hello"):
@@ -705,71 +1137,146 @@ class AgentRuntime:
         """
         await self._ensure_provider()
 
-        await self.save_turn("user", user_input, attachments=attachments)
-
-        system_prompt = await self.assemble_system_prompt()
-        messages = list(self._history)
-        api_messages = self._prepare_messages_for_api(messages)
-        tools = self._get_all_tools()
-
-        max_tool_rounds = self.config.max_tool_rounds
-        rounds = 0
-
-        while rounds < max_tool_rounds:
-            rounds += 1
-
-            # Warn the agent 2 rounds before the limit
-            if rounds == max_tool_rounds - 1:
-                api_messages.append({
-                    "role": "user",
-                    "content": (
-                        "[SYSTEM: You have 1 tool-use round remaining. "
-                        "Wrap up your current task and provide a final response. "
-                        "If work remains, summarize what's done and what still needs "
-                        "to be completed so the user can continue in a follow-up.]"
-                    ),
-                })
-
-            logger.debug(
-                "Streaming API call round %d/%d for %s (%d messages)",
-                rounds, max_tool_rounds, self.config.agent_id, len(api_messages),
+        # Wake-up bracket setup
+        hard_s, hard_cost = _resolve_hard_budgets(self.config)
+        started_at = datetime.now(UTC)
+        cost_at_start = await self._usage_cost_snapshot()
+        execution = None
+        if self._executions is not None:
+            execution = await self._executions.record_start(
+                agent_id=self.config.agent_id,
+                triggering_event_id=triggering_event_id,
             )
 
-            full_text = ""
-            tool_events: list[StreamEvent] = []
-            usage: TokenUsage | None = None
+        final_status = AgentExecutionStatus.COMPLETED
+        try:
+            # Save user turn — skipped for ephemeral wake-ups.
+            if not ephemeral:
+                await self.save_turn(
+                    "user", user_input, attachments=attachments,
+                )
 
-            async for event in self.provider.send_message(
-                messages=api_messages,
-                system_prompt=system_prompt,
-                tools=tools,
-            ):
-                if event.event_type == StreamEventType.TEXT_DELTA:
-                    full_text += event.text
-                    yield event.text
-                elif event.event_type == StreamEventType.TOOL_CALL_END:
-                    tool_events.append(event)
-                elif event.event_type == StreamEventType.MESSAGE_DONE:
-                    usage = event.usage
+            # Auto-compact if context window is getting full
+            compact_result = await auto_compact_if_needed(self)
+            if compact_result and compact_result.success:
+                logger.info(
+                    "Auto-compacted %s before streaming API call (%d→%d tokens)",
+                    self.config.agent_id,
+                    compact_result.pre_compact_tokens,
+                    compact_result.post_compact_tokens,
+                )
 
-            if tool_events:
-                # Handle tool calls, then loop for next round
-                assistant_content = self._build_assistant_content(full_text, tool_events)
-                api_messages.append({"role": "assistant", "content": assistant_content})
-                tool_results = await self._run_tools(tool_events)
-                api_messages.append({"role": "user", "content": tool_results})
-                # Yield to Qt event loop before starting the next streaming round.
-                await asyncio.sleep(0)
-                # Blank line to visually separate tool round from final text
-                yield "\n"
-                continue
-            else:
-                # Stream complete — save and return
-                self._log_usage(usage)
-                await self.save_turn("assistant", full_text)
+            # Build messages for API call (with cache-aware system prompt)
+            system_prompt_blocks = await self.assemble_system_prompt_blocks()
+            system_prompt = "\n\n---\n\n".join(b["text"] for b in system_prompt_blocks)
+            messages = list(self._history)
+            api_messages = self._prepare_messages_for_api(messages)
+            tools = self._get_all_tools()
+
+            max_tool_rounds = self.config.max_tool_rounds
+            rounds = 0
+            last_full_text = ""
+            budget_exit = False
+
+            while rounds < max_tool_rounds:
+                # Hard-budget checks between tool calls (Section 6.2).
+                elapsed = (datetime.now(UTC) - started_at).total_seconds()
+                if elapsed > hard_s:
+                    final_status = AgentExecutionStatus.TIMEOUT
+                    budget_exit = True
+                    break
+                cost_delta = await self._usage_cost_snapshot() - cost_at_start
+                if cost_delta > hard_cost:
+                    final_status = AgentExecutionStatus.COST_EXCEEDED
+                    budget_exit = True
+                    break
+
+                rounds += 1
+
+                # Warn the agent 2 rounds before the limit
+                if rounds == max_tool_rounds - 1:
+                    api_messages.append({
+                        "role": "user",
+                        "content": (
+                            "[SYSTEM: You have 1 tool-use round remaining. "
+                            "Wrap up your current task and provide a final response. "
+                            "If work remains, summarize what's done and what still needs "
+                            "to be completed so the user can continue in a follow-up.]"
+                        ),
+                    })
+
+                logger.debug(
+                    "Streaming API call round %d/%d for %s (%d messages)",
+                    rounds, max_tool_rounds, self.config.agent_id, len(api_messages),
+                )
+
+                full_text = ""
+                tool_events: list[StreamEvent] = []
+                usage: TokenUsage | None = None
+
+                async for event in self.provider.send_message(
+                    messages=api_messages,
+                    system_prompt=system_prompt,
+                    tools=tools,
+                    system_prompt_blocks=system_prompt_blocks,
+                ):
+                    if event.event_type == StreamEventType.TEXT_DELTA:
+                        full_text += event.text
+                        yield event.text
+                    elif event.event_type == StreamEventType.TOOL_CALL_END:
+                        tool_events.append(event)
+                    elif event.event_type == StreamEventType.MESSAGE_DONE:
+                        usage = event.usage
+
+                last_full_text = full_text
+
+                if tool_events:
+                    # Handle tool calls, then loop for next round
+                    assistant_content = self._build_assistant_content(full_text, tool_events)
+                    api_messages.append({"role": "assistant", "content": assistant_content})
+                    tool_results = await self._run_tools(tool_events)
+                    api_messages.append({"role": "user", "content": tool_results})
+                    # Yield to Qt event loop before starting the next streaming round.
+                    await asyncio.sleep(0)
+                    # Blank line to visually separate tool round from final text
+                    yield "\n"
+                    continue
+                else:
+                    # Stream complete — save and return.
+                    # Skipped for ephemeral wake-ups.
+                    self._log_usage(usage)
+                    if not ephemeral:
+                        await self.save_turn("assistant", full_text)
+                    return
+
+            if budget_exit:
+                # Persist the partial assistant output (if any) so
+                # conversation state stays consistent (Section 6.5).
+                # Skipped for ephemeral wake-ups.
+                if last_full_text and not ephemeral:
+                    await self.save_turn("assistant", last_full_text)
+                label = (
+                    "time budget"
+                    if final_status == AgentExecutionStatus.TIMEOUT
+                    else "cost budget"
+                )
+                yield f"\n[Wake-up ended early: {label} exceeded.]"
                 return
 
-        yield f"\n[Error: Agent exceeded maximum tool-use rounds ({max_tool_rounds}). You can increase this in agent settings.]"
+            yield f"\n[Error: Agent exceeded maximum tool-use rounds ({max_tool_rounds}). You can increase this in agent settings.]"
+        except Exception:
+            final_status = AgentExecutionStatus.FAILED
+            raise
+        finally:
+            if execution is not None and self._executions is not None:
+                cost_incurred = max(
+                    (await self._usage_cost_snapshot()) - cost_at_start, 0.0,
+                )
+                await self._executions.record_end(
+                    execution.execution_id,
+                    final_status,
+                    cost_incurred=cost_incurred,
+                )
 
     # -----------------------------------------------------------------
     # Shared helpers

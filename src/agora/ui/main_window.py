@@ -47,10 +47,14 @@ from agora.ui.widgets.agent_wizard import AddAgentWizard, DeleteAgentDialog
 from agora.ui.widgets.approval_panel import ApprovalPanel
 from agora.ui.widgets.broadcast_composer import BroadcastComposer
 from agora.ui.widgets.bus_viewer import BusViewer
+from agora.ui.widgets.digest_preview import DigestPreviewPanel
+from agora.ui.widgets.escalation_panel import EscalationPanel
+from agora.ui.widgets.triage_review_panel import TriageReviewPanel
 from agora.ui.widgets.chat_widget import ChatWidget
 from agora.ui.widgets.mcp_dashboard import MCPDashboard
 from agora.ui.widgets.mcp_registry_panel import MCPRegistryPanel
 from agora.ui.widgets.pm_dashboard_widget import PMDashboardWidget
+from agora.ui.widgets.hybrid_panel import HybridPanel
 from agora.ui.widgets.usage_panel import UsagePanel, UsageStatusWidget
 from agora.ui.widgets.workspace_panel import WorkspacePanel
 
@@ -85,6 +89,10 @@ class MainWindow(QMainWindow):
         self._agent_splitters: dict[str, QSplitter] = {}
         self._workspace_visible: dict[str, bool] = {}  # per-agent visibility
         self._bus_viewer: BusViewer | None = None
+        self._triage_review_panel: TriageReviewPanel | None = None
+        self._escalation_panel: EscalationPanel | None = None
+        self._digest_preview_panel: DigestPreviewPanel | None = None
+        self._notifications_timer: QTimer | None = None
         self._mcp_dashboard: MCPDashboard | None = None
         self._mcp_registry = MCPRegistry(db)
         self._mcp_registry_panel: MCPRegistryPanel | None = None
@@ -92,6 +100,7 @@ class MainWindow(QMainWindow):
         self._usage_panel: UsagePanel | None = None
         self._usage_status: UsageStatusWidget | None = None
         self._pm_dashboard: PMDashboardWidget | None = None
+        self._hybrid_panel: HybridPanel | None = None
         self._config_manager: ConfigManager | None = None
 
         # Provider health state (V2)
@@ -162,6 +171,42 @@ class MainWindow(QMainWindow):
         bus_action.triggered.connect(self._toggle_bus_viewer)
         toolbar.addAction(bus_action)
 
+        # Triage Review (Phase 5) — opt-in audit surface for triage decisions.
+        triage_action = QAction("🧪 Triage", self)
+        triage_action.setToolTip(
+            "Review triage decisions with reasoning and annotate "
+            "should_have_forwarded / should_have_dropped"
+        )
+        triage_action.triggered.connect(self._toggle_triage_review)
+        toolbar.addAction(triage_action)
+
+        # Escalations (Phase 6 Prompt 4) — operator-resolution surface
+        # for pending escalation notifications. Always visible in the
+        # toolbar, but the panel lazily shows a "Notifications disabled"
+        # hint if ENABLE_NOTIFICATIONS=False.
+        self._escalation_action = QAction("⚠ Escalations", self)
+        self._escalation_action.setToolTip(
+            "Resolve pending escalation notifications "
+            "(route / handle personally / drop)"
+        )
+        self._escalation_action.triggered.connect(
+            self._toggle_escalation_panel,
+        )
+        toolbar.addAction(self._escalation_action)
+
+        # Digest preview (Phase 6 Prompt 5) — peek at the last 24 hours
+        # of digest-urgency notifications before the DigestAdapter's
+        # scheduled fire turns them into an email.
+        self._digest_action = QAction("📬 Digest", self)
+        self._digest_action.setToolTip(
+            "Preview the next scheduled digest — last 24h of "
+            "digest-urgency notifications"
+        )
+        self._digest_action.triggered.connect(
+            self._toggle_digest_preview,
+        )
+        toolbar.addAction(self._digest_action)
+
         # MCP Dashboard
         mcp_action = QAction("🔌 MCP", self)
         mcp_action.setToolTip("MCP server status dashboard (Ctrl+M)")
@@ -185,6 +230,12 @@ class MainWindow(QMainWindow):
         pm_action.setToolTip("Project management dashboard — Gantt & Mind Map (Ctrl+G)")
         pm_action.triggered.connect(self._toggle_pm_dashboard)
         toolbar.addAction(pm_action)
+
+        # Hybrid Execution Panel
+        hybrid_action = QAction("⚡ Hybrid", self)
+        hybrid_action.setToolTip("Hybrid execution status — local tool agent (Ctrl+Y)")
+        hybrid_action.triggered.connect(self._toggle_hybrid_panel)
+        toolbar.addAction(hybrid_action)
 
         toolbar.addSeparator()
 
@@ -354,6 +405,17 @@ class MainWindow(QMainWindow):
         self._status_bar.addPermanentWidget(self._status_supervision)
         self._status_bar.addPermanentWidget(self._status_approval)
 
+        # Notification count bubble (Phase 6 Prompt 4) — sums pending
+        # approvals + unresolved escalations. Only visible when the
+        # notification subsystem is enabled; hidden otherwise so the
+        # status bar stays quiet on pre-Phase-6 deployments.
+        self._status_notifications = QLabel("")
+        self._status_notifications.setStyleSheet(
+            "color: #f59e0b; font-weight: bold;",
+        )
+        self._status_notifications.setVisible(False)
+        self._status_bar.addPermanentWidget(self._status_notifications)
+
         # Provider health summary (V2)
         self._status_providers = QLabel("")
         self._status_providers.setStyleSheet("color: #9ca3af;")
@@ -392,6 +454,8 @@ class MainWindow(QMainWindow):
             if self._project_manager:
                 self._project_manager.load_projects()
                 self._populate_project_combo()
+                # Wire project manager into orchestrator for tick daemon
+                self._orchestrator.set_project_manager(self._project_manager)
 
             # Initialize usage tracking status bar widget
             if self._orchestrator.usage_tracker:
@@ -399,6 +463,21 @@ class MainWindow(QMainWindow):
                     self._orchestrator.usage_tracker
                 )
                 self._status_bar.addPermanentWidget(self._usage_status)
+
+            # Start local task daemon and worker (KAIROS-inspired)
+            try:
+                await self._orchestrator.start_local_tasks()
+            except Exception:
+                logger.warning("Local task services unavailable", exc_info=True)
+
+            # Start the event-driven daemon (dispatcher + source adapters)
+            # when ENABLE_EVENT_SYSTEM is on. Noop otherwise.
+            try:
+                await self._orchestrator.start_event_system()
+            except Exception:
+                logger.warning(
+                    "Event-driven daemon start failed", exc_info=True,
+                )
 
             self._populate_agent_list()
             self._status_bar.showMessage(
@@ -411,9 +490,67 @@ class MainWindow(QMainWindow):
             self._health_timer.start(60_000)  # Every 60 seconds
             # Initial check after a short delay
             QTimer.singleShot(3000, self._run_provider_health_checks)
+
+            # Phase 6 Prompt 4 — notification count bubble.
+            self._setup_notifications_indicator()
         except Exception:
             logger.exception("Failed to initialize backend")
             self._status_bar.showMessage("⚠ Backend initialization failed", 0)
+
+    def _setup_notifications_indicator(self) -> None:
+        """Wire the pending-approvals + unresolved-escalations bubble.
+
+        Does nothing when the notification subsystem is disabled —
+        the bubble stays invisible, so pre-Phase-6 deployments don't
+        see a new widget appear out of nowhere.
+        """
+        if getattr(self._orchestrator, "notification_manager", None) is None:
+            return
+        self._status_notifications.setVisible(True)
+
+        self._notifications_timer = QTimer(self)
+        self._notifications_timer.timeout.connect(
+            lambda: asyncio.ensure_future(
+                self._refresh_notifications_indicator()
+            )
+        )
+        self._notifications_timer.start(10_000)
+        # First update after a brief delay so the DB pool is settled.
+        QTimer.singleShot(
+            1000,
+            lambda: asyncio.ensure_future(
+                self._refresh_notifications_indicator()
+            ),
+        )
+
+    async def _refresh_notifications_indicator(self) -> None:
+        from agora.core.notifications import NotificationType
+
+        manager = getattr(
+            self._orchestrator, "notification_manager", None,
+        )
+        if manager is None:
+            return
+        try:
+            pending_approvals = await self._bus.get_pending_approval_count()
+            unresolved_esc = await manager.count_unresolved(
+                type=NotificationType.ESCALATION,
+            )
+        except Exception:
+            logger.exception(
+                "Notifications indicator refresh failed",
+            )
+            return
+        total = int(pending_approvals) + int(unresolved_esc)
+        if total > 0:
+            self._status_notifications.setText(f"🔔 {total}")
+            self._status_notifications.setToolTip(
+                f"{pending_approvals} pending approval(s), "
+                f"{unresolved_esc} unresolved escalation(s)"
+            )
+        else:
+            self._status_notifications.setText("")
+            self._status_notifications.setToolTip("")
 
     def _populate_agent_list(self) -> None:
         """Fill the sidebar with loaded agents (filtered by active project)."""
@@ -435,12 +572,17 @@ class MainWindow(QMainWindow):
 
             # Tooltip with provider info
             provider_cfg = config.get_provider_config()
+            runtime_note = (
+                "\nRuntime: hybrid (local tool execution)" 
+                if config.runtime_type == "hybrid" else ""
+            )
             item.setToolTip(
                 f"{config.description}\n\n"
                 f"Provider: {provider_cfg.provider_type}\n"
                 f"Model: {provider_cfg.model}\n"
                 f"Capabilities: {', '.join(config.capabilities)}\n"
                 f"MCP servers: {len(config.mcp_servers)}"
+                f"{runtime_note}"
             )
             self._agent_list.addItem(item)
 
@@ -451,6 +593,10 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _provider_badge(config: AgentConfig) -> str:
         """Return a short badge label for the agent's provider type."""
+        # Hybrid agents always get the LOCAL badge regardless of provider config
+        if config.runtime_type == "hybrid":
+            return "[LOCAL ⚡]"
+
         pcfg = config.get_provider_config()
         ptype = pcfg.provider_type
 
@@ -756,6 +902,11 @@ class MainWindow(QMainWindow):
             self._toggle_pm_dashboard
         )
 
+        # Ctrl+Y — toggle Hybrid panel
+        QShortcut(QKeySequence("Ctrl+Y"), self).activated.connect(
+            self._toggle_hybrid_panel
+        )
+
         # Ctrl+W — toggle workspace panel
         QShortcut(QKeySequence("Ctrl+W"), self).activated.connect(
             self._toggle_workspace_panel
@@ -832,6 +983,101 @@ class MainWindow(QMainWindow):
 
         self._content_stack.setCurrentWidget(self._bus_viewer)
         self._status_bar.showMessage("Message Bus Viewer", 3000)
+
+    def _toggle_triage_review(self) -> None:
+        """Show or hide the Triage Review panel (Phase 5).
+
+        Lazily constructs a TriageReviewManager + TriageReviewPanel on
+        first use, matching the bus-viewer pattern. Read-only in Phase 5
+        — annotation affordances inside the panel are the only active
+        writes; escalation resolution is deferred to Phase 6.
+        """
+        if self._triage_review_panel is not None:
+            if self._content_stack.currentWidget() == self._triage_review_panel:
+                self._return_to_active_agent()
+                return
+
+        if self._triage_review_panel is None:
+            from agora.core.triage_review import TriageReviewManager
+            self._triage_review_panel = TriageReviewPanel(
+                manager=TriageReviewManager(self._db),
+            )
+            self._content_stack.addWidget(self._triage_review_panel)
+
+        self._content_stack.setCurrentWidget(self._triage_review_panel)
+        self._status_bar.showMessage("Triage Review", 3000)
+
+    def _toggle_escalation_panel(self) -> None:
+        """Show or hide the Escalation Panel (Phase 6 Prompt 4).
+
+        Lazy-constructs the panel on first use. When
+        ``ENABLE_NOTIFICATIONS=False`` (orchestrator.notification_manager
+        is None), shows a brief status message and stays on the
+        current content — the panel itself is inert without a manager.
+        """
+        manager = getattr(
+            self._orchestrator, "notification_manager", None,
+        )
+        if manager is None:
+            self._status_bar.showMessage(
+                "Notifications disabled "
+                "(set AGORA_ENABLE_NOTIFICATIONS=1)",
+                4000,
+            )
+            return
+
+        if self._escalation_panel is not None:
+            if (
+                self._content_stack.currentWidget()
+                == self._escalation_panel
+            ):
+                self._return_to_active_agent()
+                return
+
+        if self._escalation_panel is None:
+            self._escalation_panel = EscalationPanel(
+                manager=manager,
+                registry=self._registry,
+            )
+            self._content_stack.addWidget(self._escalation_panel)
+
+        self._content_stack.setCurrentWidget(self._escalation_panel)
+        self._status_bar.showMessage("Escalations", 3000)
+
+    def _toggle_digest_preview(self) -> None:
+        """Show or hide the digest preview (Phase 6 Prompt 5).
+
+        Lazy-constructs the panel. When the notification subsystem is
+        disabled, falls back to a status-bar hint (same UX as the
+        Escalation panel toggle).
+        """
+        manager = getattr(
+            self._orchestrator, "notification_manager", None,
+        )
+        if manager is None:
+            self._status_bar.showMessage(
+                "Notifications disabled "
+                "(set AGORA_ENABLE_NOTIFICATIONS=1)",
+                4000,
+            )
+            return
+
+        if self._digest_preview_panel is not None:
+            if (
+                self._content_stack.currentWidget()
+                == self._digest_preview_panel
+            ):
+                self._return_to_active_agent()
+                return
+
+        if self._digest_preview_panel is None:
+            self._digest_preview_panel = DigestPreviewPanel(
+                manager=manager,
+            )
+            self._content_stack.addWidget(self._digest_preview_panel)
+
+        self._content_stack.setCurrentWidget(self._digest_preview_panel)
+        self._status_bar.showMessage("Digest preview", 3000)
 
     def _toggle_mcp_dashboard(self) -> None:
         """Show or hide the MCP status dashboard."""
@@ -981,6 +1227,21 @@ class MainWindow(QMainWindow):
         self._content_stack.setCurrentWidget(self._pm_dashboard)
         self._status_bar.showMessage("PM Dashboard", 3000)
 
+    def _toggle_hybrid_panel(self) -> None:
+        """Show or hide the hybrid execution status panel (Ctrl+Y)."""
+        if self._hybrid_panel is not None:
+            if self._content_stack.currentWidget() == self._hybrid_panel:
+                self._return_to_active_agent()
+                return
+
+        if self._hybrid_panel is None:
+            self._hybrid_panel = HybridPanel(orchestrator=self._orchestrator)
+            self._content_stack.addWidget(self._hybrid_panel)
+
+        asyncio.ensure_future(self._hybrid_panel.refresh())
+        self._content_stack.setCurrentWidget(self._hybrid_panel)
+        self._status_bar.showMessage("Hybrid Execution Panel", 3000)
+
     def _open_broadcast_composer(self) -> None:
         """Open the broadcast message composer dialog."""
         dialog = BroadcastComposer(
@@ -1064,6 +1325,23 @@ class MainWindow(QMainWindow):
         self._populate_agent_list()
         project = self._project_manager.active_project
         self._status_bar.showMessage(f"Project: {project.name}", 3000)
+
+        # Auto-activate agents in the new project (KAIROS tick daemon)
+        if self._orchestrator.tick_daemon:
+            asyncio.ensure_future(self._activate_project(project_id))
+
+    async def _activate_project(self, project_id: str) -> None:
+        """Activate all agents in a project (process pending bus messages)."""
+        try:
+            results = await self._orchestrator.tick_daemon.activate_project(project_id)
+            total = sum(results.values())
+            if total:
+                agents = ", ".join(f"{k}({v})" for k, v in results.items())
+                self._status_bar.showMessage(
+                    f"Auto-processed {total} message(s): {agents}", 5000,
+                )
+        except Exception:
+            logger.warning("Project activation sweep failed", exc_info=True)
 
     def _open_agent_directory(self) -> None:
         """Open the Agent Directory dialog."""
@@ -1428,6 +1706,8 @@ class MainWindow(QMainWindow):
                 self._usage_panel.stop()
             if self._usage_status:
                 self._usage_status.stop()
+            if self._hybrid_panel:
+                self._hybrid_panel.stop()
             if hasattr(self, "_unread_timer"):
                 self._unread_timer.stop()
 

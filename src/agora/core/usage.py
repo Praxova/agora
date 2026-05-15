@@ -1,0 +1,280 @@
+"""Usage tracking and cost calculation for Agora.
+
+Records per-message API usage (tokens, cost) from both the Messages API
+and the Claude Agent SDK.  Provides rollup queries for daily, weekly,
+and per-agent cost summaries that power the usage dashboard.
+
+All costs are calculated locally from token counts + known pricing.
+Optionally, the Anthropic Admin API can be queried for authoritative
+cost data, but that requires an Admin API key (sk-ant-admin...).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timedelta, UTC
+from typing import Any
+
+from agora.core.database import Database
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Pricing table (per million tokens, USD)
+# Updated: February 2026
+# ---------------------------------------------------------------------------
+
+PRICING: dict[str, dict[str, float]] = {
+    "claude-sonnet-4-5-20250929": {
+        "input": 3.00,
+        "output": 15.00,
+        "cache_read": 0.30,
+        "cache_write": 3.75,
+    },
+    "claude-haiku-4-5-20251001": {
+        "input": 1.00,
+        "output": 5.00,
+        "cache_read": 0.10,
+        "cache_write": 1.25,
+    },
+    "claude-opus-4-5-20250918": {
+        "input": 5.00,
+        "output": 25.00,
+        "cache_read": 0.50,
+        "cache_write": 6.25,
+    },
+    "claude-opus-4-6-20260115": {
+        "input": 5.00,
+        "output": 25.00,
+        "cache_read": 0.50,
+        "cache_write": 6.25,
+    },
+}
+
+DEFAULT_PRICING = PRICING["claude-sonnet-4-5-20250929"]
+
+
+def estimate_cost(
+    model: str,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    cache_creation_tokens: int = 0,
+) -> float:
+    """Estimate cost in USD from token counts and model pricing."""
+    rates = PRICING.get(model, DEFAULT_PRICING)
+    cost = (
+        (input_tokens / 1_000_000) * rates["input"]
+        + (output_tokens / 1_000_000) * rates["output"]
+        + (cache_read_tokens / 1_000_000) * rates["cache_read"]
+        + (cache_creation_tokens / 1_000_000) * rates["cache_write"]
+    )
+    return cost
+
+
+class UsageTracker:
+    """Records and queries API usage data.
+
+    Backed by the ``usage_log`` table in Agora's PostgreSQL database.
+    The table is created by Database.connect() during schema init.
+    """
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    # -----------------------------------------------------------------
+    # Recording usage
+    # -----------------------------------------------------------------
+
+    async def log_usage(
+        self,
+        agent_id: str,
+        runtime_type: str,
+        model: str | None = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_creation_tokens: int = 0,
+        cost_usd: float | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Record a single API usage event."""
+        if cost_usd is None and model:
+            cost_usd = estimate_cost(
+                model, input_tokens, output_tokens,
+                cache_read_tokens, cache_creation_tokens,
+            )
+        cost_usd = cost_usd or 0.0
+
+        now = datetime.now(UTC)
+        meta_json = json.dumps(metadata or {})
+
+        await self.db.execute(
+            """INSERT INTO usage_log
+               (agent_id, timestamp, runtime_type, model,
+                input_tokens, output_tokens,
+                cache_read_tokens, cache_creation_tokens,
+                cost_usd, metadata)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)""",
+            agent_id, now, runtime_type, model or "",
+            input_tokens, output_tokens,
+            cache_read_tokens, cache_creation_tokens,
+            cost_usd, meta_json,
+        )
+
+        logger.info(
+            "Usage logged: %s (%s) — %d in / %d out — $%.6f",
+            agent_id, model or "unknown", input_tokens, output_tokens, cost_usd,
+        )
+
+    # -----------------------------------------------------------------
+    # Querying usage
+    # -----------------------------------------------------------------
+
+    async def get_last_message_cost(self) -> dict[str, Any] | None:
+        """Get the cost of the most recent API call."""
+        row = await self.db.fetchrow(
+            """SELECT agent_id, model, input_tokens, output_tokens,
+                      cache_read_tokens, cache_creation_tokens,
+                      cost_usd, timestamp
+               FROM usage_log
+               ORDER BY id DESC LIMIT 1"""
+        )
+        if row is None:
+            return None
+        return dict(row)
+
+    async def get_daily_cost(self, date: str | None = None) -> float:
+        """Get total cost for a given date (YYYY-MM-DD). Defaults to today."""
+        from datetime import date as date_type
+        if date is None:
+            d = datetime.now(UTC).date()
+        else:
+            d = date_type.fromisoformat(date)
+        row = await self.db.fetchrow(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) AS total FROM usage_log "
+            "WHERE timestamp::date = $1",
+            d,
+        )
+        return row["total"] if row else 0.0
+
+    async def get_weekly_cost(self) -> float:
+        """Get rolling 7-day total cost."""
+        cutoff = datetime.now(UTC) - timedelta(days=7)
+        row = await self.db.fetchrow(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) AS total FROM usage_log "
+            "WHERE timestamp >= $1",
+            cutoff,
+        )
+        return row["total"] if row else 0.0
+
+    async def get_total_cost(self) -> float:
+        """Get all-time total cost."""
+        row = await self.db.fetchrow(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) AS total FROM usage_log"
+        )
+        return row["total"] if row else 0.0
+
+    async def get_agent_cost(
+        self, agent_id: str, days: int | None = None,
+    ) -> float:
+        """Get total cost for a specific agent, optionally within N days."""
+        if days is not None:
+            cutoff = datetime.now(UTC) - timedelta(days=days)
+            row = await self.db.fetchrow(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) AS total FROM usage_log "
+                "WHERE agent_id = $1 AND timestamp >= $2",
+                agent_id, cutoff,
+            )
+        else:
+            row = await self.db.fetchrow(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) AS total FROM usage_log "
+                "WHERE agent_id = $1",
+                agent_id,
+            )
+        return row["total"] if row else 0.0
+
+    async def get_agent_breakdown(
+        self, days: int = 7,
+    ) -> list[dict[str, Any]]:
+        """Get per-agent cost breakdown for the last N days."""
+        cutoff = datetime.now(UTC) - timedelta(days=days)
+        rows = await self.db.fetch(
+            """SELECT agent_id,
+                      COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
+                      COUNT(*) AS messages,
+                      COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens
+               FROM usage_log
+               WHERE timestamp >= $1
+               GROUP BY agent_id
+               ORDER BY cost_usd DESC""",
+            cutoff,
+        )
+        return [dict(row) for row in rows]
+
+    async def get_daily_history(
+        self, days: int = 30,
+    ) -> list[dict[str, Any]]:
+        """Get daily cost totals for the last N days."""
+        cutoff = datetime.now(UTC) - timedelta(days=days)
+        rows = await self.db.fetch(
+            """SELECT timestamp::date AS date,
+                      COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
+                      COUNT(*) AS messages,
+                      COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens
+               FROM usage_log
+               WHERE timestamp >= $1
+               GROUP BY timestamp::date
+               ORDER BY date ASC""",
+            cutoff,
+        )
+        return [
+            {
+                "date": str(row["date"]),
+                "cost_usd": row["cost_usd"],
+                "messages": row["messages"],
+                "tokens": row["tokens"],
+            }
+            for row in rows
+        ]
+
+    async def get_model_breakdown(
+        self, days: int = 7,
+    ) -> list[dict[str, Any]]:
+        """Get per-model cost breakdown for the last N days."""
+        cutoff = datetime.now(UTC) - timedelta(days=days)
+        rows = await self.db.fetch(
+            """SELECT model,
+                      COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
+                      COUNT(*) AS messages,
+                      COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                      COALESCE(SUM(output_tokens), 0) AS output_tokens
+               FROM usage_log
+               WHERE timestamp >= $1
+               GROUP BY model
+               ORDER BY cost_usd DESC""",
+            cutoff,
+        )
+        return [dict(row) for row in rows]
+
+    async def get_session_stats(self) -> dict[str, Any]:
+        """Get aggregate stats for the current session."""
+        row = await self.db.fetchrow(
+            """SELECT COALESCE(SUM(cost_usd), 0.0) AS total_cost,
+                      COUNT(*) AS total_messages,
+                      COALESCE(SUM(input_tokens), 0) AS total_input,
+                      COALESCE(SUM(output_tokens), 0) AS total_output,
+                      MIN(timestamp) AS first_usage,
+                      MAX(timestamp) AS last_usage
+               FROM usage_log"""
+        )
+        return {
+            "total_cost": row["total_cost"],
+            "total_messages": row["total_messages"],
+            "total_input_tokens": row["total_input"],
+            "total_output_tokens": row["total_output"],
+            "first_usage": str(row["first_usage"]) if row["first_usage"] else None,
+            "last_usage": str(row["last_usage"]) if row["last_usage"] else None,
+        }

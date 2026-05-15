@@ -1,0 +1,312 @@
+"""Integration tests for hybrid execution wiring into Agora core.
+
+Tests verify orchestrator recognizes runtime_type="hybrid", creates
+LocalToolAgent, and that config settings are properly defined.
+Uses mocks — no real Ollama or MCP servers needed.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+import yaml
+
+from agora.core.config import (
+    HYBRID_COMPRESSION_TOKEN_BUDGET,
+    HYBRID_MAX_TOOL_CALLS,
+    HYBRID_OLLAMA_ENDPOINT,
+    HYBRID_OLLAMA_MODEL,
+    HYBRID_TASK_TIMEOUT,
+)
+from agora.core.models import AgentConfig, ProviderConfigModel
+from agora.hybrid.local_agent import LocalToolAgent
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+def _make_hybrid_config(
+    agent_id: str = "test-hybrid",
+    with_provider: bool = True,
+    with_mcp: bool = True,
+) -> AgentConfig:
+    """Create a hybrid agent config for testing."""
+    provider = None
+    if with_provider:
+        provider = ProviderConfigModel(
+            type="ollama",
+            model="qwen2.5:32b",
+            endpoint="http://localhost:11434",
+            max_tokens=8192,
+            temperature=0.1,
+        )
+
+    mcp_servers = []
+    if with_mcp:
+        from agora.core.models import MCPServerConfig
+        mcp_servers = [
+            MCPServerConfig(name="filesystem", command="npx", args=["-y", "test"]),
+        ]
+
+    return AgentConfig(
+        agent_id=agent_id,
+        name="Test Hybrid Agent",
+        description="Test hybrid agent for integration tests",
+        capabilities=["local tool execution"],
+        system_prompt="You are a test agent.",
+        runtime_type="hybrid",
+        max_tokens=8192,
+        max_tool_rounds=50,
+        provider=provider,
+        mcp_servers=mcp_servers,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator creates hybrid runtime
+# ---------------------------------------------------------------------------
+
+
+class TestOrchestratorHybrid:
+    @pytest.mark.asyncio
+    async def test_orchestrator_creates_hybrid_runtime(self):
+        """Register an agent with runtime_type='hybrid', verify LocalToolAgent created."""
+        config = _make_hybrid_config()
+
+        # Mock the Ollama provider
+        mock_provider_instance = MagicMock()
+        mock_provider_instance.connect = AsyncMock()
+        mock_provider_instance.disconnect = AsyncMock()
+        mock_provider_instance.config = MagicMock()
+        mock_provider_instance.config.model = "qwen2.5:32b"
+
+        # Mock MCPManager
+        mock_mcp_instance = MagicMock()
+        mock_mcp_instance.start = AsyncMock()
+        mock_mcp_instance.stop = AsyncMock()
+        mock_mcp_instance.is_started = True
+        mock_mcp_instance.get_anthropic_tools.return_value = [
+            {"name": "read_file", "description": "Read", "input_schema": {}},
+        ]
+
+        with patch(
+            "agora.providers.ollama_provider.OllamaProvider",
+            return_value=mock_provider_instance,
+        ) as mock_ollama_cls, \
+             patch(
+            "agora.core.orchestrator.MCPManager",
+            return_value=mock_mcp_instance,
+        ):
+            # Create a minimal orchestrator
+            mock_db = MagicMock()
+            mock_registry = MagicMock()
+            mock_registry.get.return_value = config
+            mock_bus = MagicMock()
+
+            from agora.core.orchestrator import Orchestrator
+
+            orch = Orchestrator(
+                db=mock_db,
+                registry=mock_registry,
+                bus=mock_bus,
+            )
+
+            runtime = await orch.get_runtime("test-hybrid")
+
+            # Verify we got a LocalToolAgent
+            assert isinstance(runtime, LocalToolAgent)
+            assert runtime.provider is mock_provider_instance
+            assert runtime.mcp is mock_mcp_instance
+
+            # Verify provider was connected
+            mock_provider_instance.connect.assert_called_once()
+
+            # Verify MCP was started
+            mock_mcp_instance.start.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_orchestrator_release_hybrid_runtime(self):
+        """Verify release disconnects provider and stops MCP."""
+        config = _make_hybrid_config()
+
+        mock_provider_instance = MagicMock()
+        mock_provider_instance.connect = AsyncMock()
+        mock_provider_instance.disconnect = AsyncMock()
+        mock_provider_instance.config = MagicMock()
+        mock_provider_instance.config.model = "qwen2.5:32b"
+
+        mock_mcp_instance = MagicMock()
+        mock_mcp_instance.start = AsyncMock()
+        mock_mcp_instance.stop = AsyncMock()
+        mock_mcp_instance.is_started = True
+
+        with patch(
+            "agora.providers.ollama_provider.OllamaProvider",
+            return_value=mock_provider_instance,
+        ), \
+             patch(
+            "agora.core.orchestrator.MCPManager",
+            return_value=mock_mcp_instance,
+        ):
+            mock_db = MagicMock()
+            mock_registry = MagicMock()
+            mock_registry.get.return_value = config
+            mock_bus = MagicMock()
+
+            from agora.core.orchestrator import Orchestrator
+
+            orch = Orchestrator(
+                db=mock_db,
+                registry=mock_registry,
+                bus=mock_bus,
+            )
+
+            await orch.get_runtime("test-hybrid")
+            await orch.release_runtime("test-hybrid")
+
+            # Verify provider was disconnected
+            mock_provider_instance.disconnect.assert_called_once()
+
+            # Verify MCP was stopped
+            mock_mcp_instance.stop.assert_called_once()
+
+            # Verify runtime was removed
+            assert "test-hybrid" not in orch._runtimes
+
+    @pytest.mark.asyncio
+    async def test_orchestrator_hybrid_uses_agent_provider_config(self):
+        """Hybrid runtime uses agent's provider config when available."""
+        config = _make_hybrid_config(with_provider=True)
+
+        mock_provider_instance = MagicMock()
+        mock_provider_instance.connect = AsyncMock()
+        mock_provider_instance.config = MagicMock()
+        mock_provider_instance.config.model = "qwen2.5:32b"
+
+        mock_mcp_instance = MagicMock()
+        mock_mcp_instance.start = AsyncMock()
+        mock_mcp_instance.is_started = True
+
+        with patch(
+            "agora.providers.ollama_provider.OllamaProvider",
+            return_value=mock_provider_instance,
+        ) as mock_ollama_cls, \
+             patch(
+            "agora.core.orchestrator.MCPManager",
+            return_value=mock_mcp_instance,
+        ):
+            mock_db = MagicMock()
+            mock_registry = MagicMock()
+            mock_registry.get.return_value = config
+            mock_bus = MagicMock()
+
+            from agora.core.orchestrator import Orchestrator
+
+            orch = Orchestrator(
+                db=mock_db,
+                registry=mock_registry,
+                bus=mock_bus,
+            )
+
+            await orch.get_runtime("test-hybrid")
+
+            # Verify OllamaProvider was called with agent's config
+            call_args = mock_ollama_cls.call_args[0][0]
+            assert call_args.model == "qwen2.5:32b"
+            assert call_args.endpoint == "http://localhost:11434"
+
+    @pytest.mark.asyncio
+    async def test_orchestrator_hybrid_falls_back_to_defaults(self):
+        """Hybrid runtime falls back to HYBRID_* defaults when no provider config."""
+        config = _make_hybrid_config(with_provider=False)
+
+        mock_provider_instance = MagicMock()
+        mock_provider_instance.connect = AsyncMock()
+        mock_provider_instance.config = MagicMock()
+        mock_provider_instance.config.model = HYBRID_OLLAMA_MODEL
+
+        mock_mcp_instance = MagicMock()
+        mock_mcp_instance.start = AsyncMock()
+        mock_mcp_instance.is_started = True
+
+        with patch(
+            "agora.providers.ollama_provider.OllamaProvider",
+            return_value=mock_provider_instance,
+        ) as mock_ollama_cls, \
+             patch(
+            "agora.core.orchestrator.MCPManager",
+            return_value=mock_mcp_instance,
+        ):
+            mock_db = MagicMock()
+            mock_registry = MagicMock()
+            mock_registry.get.return_value = config
+            mock_bus = MagicMock()
+
+            from agora.core.orchestrator import Orchestrator
+
+            orch = Orchestrator(
+                db=mock_db,
+                registry=mock_registry,
+                bus=mock_bus,
+            )
+
+            await orch.get_runtime("test-hybrid")
+
+            call_args = mock_ollama_cls.call_args[0][0]
+            assert call_args.model == HYBRID_OLLAMA_MODEL
+            assert call_args.endpoint == HYBRID_OLLAMA_ENDPOINT
+
+
+# ---------------------------------------------------------------------------
+# Agent YAML loading
+# ---------------------------------------------------------------------------
+
+
+class TestHybridAgentYAML:
+    def test_hybrid_agent_registered(self):
+        """Load agent YAML, verify it parses correctly with hybrid runtime_type."""
+        yaml_path = Path(__file__).resolve().parents[2] / "config" / "agents" / "tool-proxy.yaml"
+        if not yaml_path.exists():
+            pytest.skip("tool-proxy.yaml not found")
+
+        with open(yaml_path) as f:
+            data = yaml.safe_load(f)
+
+        config = AgentConfig(**data)
+        assert config.agent_id == "tool-proxy"
+        assert config.runtime_type == "hybrid"
+        assert config.model == "qwen2.5:32b"
+        assert "local tool execution" in config.capabilities
+        assert config.provider is not None
+        assert config.provider.type == "ollama"
+        assert config.max_tool_rounds == 50
+        assert len(config.mcp_servers) >= 1
+
+
+# ---------------------------------------------------------------------------
+# Config settings
+# ---------------------------------------------------------------------------
+
+
+class TestConfigHybridSettings:
+    def test_config_hybrid_settings(self):
+        """Verify default settings exist in config.py."""
+        assert HYBRID_OLLAMA_MODEL == "qwen2.5:32b"
+        assert HYBRID_OLLAMA_ENDPOINT == "http://localhost:11434"
+        assert HYBRID_MAX_TOOL_CALLS == 50
+        assert HYBRID_COMPRESSION_TOKEN_BUDGET == 2000
+        assert HYBRID_TASK_TIMEOUT == 300
+
+    def test_config_paths_namespace(self):
+        """Verify hybrid settings are accessible via the paths namespace."""
+        from agora.core.config import paths
+
+        assert paths.hybrid_ollama_model == HYBRID_OLLAMA_MODEL
+        assert paths.hybrid_ollama_endpoint == HYBRID_OLLAMA_ENDPOINT
+        assert paths.hybrid_max_tool_calls == HYBRID_MAX_TOOL_CALLS
+        assert paths.hybrid_compression_token_budget == HYBRID_COMPRESSION_TOKEN_BUDGET
+        assert paths.hybrid_task_timeout == HYBRID_TASK_TIMEOUT
