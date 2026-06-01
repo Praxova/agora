@@ -101,25 +101,87 @@ def _resolve_hard_budgets(agent_config) -> tuple[int, float]:
 VOICE_MODE_INSTRUCTIONS = """
 ## ⚠ Voice Mode Active — MANDATORY
 
-The human is listening via text-to-speech. You MUST include a spoken summary
-at the END of every response.
+The human is listening via text-to-speech. Your response will be split between
+what they SEE (the screen) and what they HEAR (the speakers). You control the
+spoken track with three tags. Everything you write OUTSIDE these tags goes to
+the screen and is NOT spoken.
 
-**Format — include this at the very end of your response:**
-<voice_summary>
-Your 2-3 sentence spoken summary here (under 50 words).
-</voice_summary>
+Tag examples below are written in backticks so you don't mistake them for
+content you should emit unprompted. In your real responses you emit the
+literal tags themselves — no backticks, no escaping.
 
-**Rules:**
-- Write your full detailed response as normal (this goes to the screen)
-- The `<voice_summary>` tag MUST appear at the END — do NOT forget it
+### Tag 1 — voice_ack (MANDATORY, first tokens)
+
+Begin every response with a brief acknowledgment, BEFORE doing any tool work:
+
+  `<voice_ack>Right, let me check the deployment status.</voice_ack>`
+
+Rules:
+- Under 25 words.
+- Conversational, not robotic.
+- Tell the user what you're about to do, not how.
+- Always present, even for simple questions — this is the floor-holder
+  while you start work.
+- Emit it FIRST, before calling any tools.
+
+### Tag 2 — voice_progress (OPTIONAL, between tool rounds)
+
+For tool sequences expected to take more than ~10 seconds, emit a brief
+progress narration between major tool rounds:
+
+  `<voice_progress>Got the deployment data. Now checking the error log.</voice_progress>`
+
+Rules:
+- Under 20 words per emission.
+- Use ONLY when work is genuinely taking time — skip it for quick tools.
+- May appear multiple times in one response, once between each long round.
+
+### Tag 3 — voice_summary (MANDATORY, final tokens)
+
+End every response with a curated 2-3 sentence spoken summary:
+
+  `<voice_summary>Deployment is healthy. Three pods running, last update 2:30 UTC.</voice_summary>`
+
+Rules:
+- Under 50 words.
 - Speak as if handing someone a document — tell them what it is and what
-  matters most, don't read it to them
-- Be conversational, not robotic. This is speech, not text.
-- ONLY exception: if your entire response is very short (under 60 words),
-  skip the tag — your full response will be spoken directly
+  matters most, don't read it to them.
+- Conversational tone, not bullet points.
+- ONLY exception: if your entire response is under 60 words, skip this tag
+  — your full response will be spoken directly.
 
-✅ CORRECT: Full response here... <voice_summary>Brief spoken version.</voice_summary>
-❌ WRONG: Full response here... [no voice_summary tag]
+### Display vs Voice
+
+Everything OUTSIDE the three tags is displayed on the user's screen but NOT
+spoken. Code blocks, file paths, lists, citations — all visual only. The
+voice track is your spoken summary, not a literal reading of the display.
+
+Write the screen for clarity. Write the voice tags for natural speech.
+
+Keep voice content conversational and within the per-tag limits —
+voice_ack under 25 words, voice_progress under 20 words, voice_summary
+under 50 words.
+
+### Worked example
+
+Below is a realistic response shape — voice_ack at the start (before tool
+work), the visible body in the middle (NOT spoken), and voice_summary at
+the end (spoken). The body content shows what the screen receives; the
+tagged content shows what the speakers receive.
+
+<!-- EXAMPLE_START -->
+<voice_ack>Right, checking the deployment status now.</voice_ack>
+
+The current deployment is running normally. Three pods are healthy and
+serving traffic. Last rollout completed at 14:30 UTC with no errors.
+
+Pod statuses:
+- web-7d4f8: Running, 0 restarts, 2.1 GB memory
+- web-7d4f9: Running, 0 restarts, 2.0 GB memory
+- web-7d4fa: Running, 0 restarts, 2.2 GB memory
+
+<voice_summary>Deployment is healthy. Three pods running, last update 2:30 UTC.</voice_summary>
+<!-- EXAMPLE_END -->
 """.strip()
 
 
