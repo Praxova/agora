@@ -17,7 +17,7 @@ import logging
 import uuid
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal, overload
 
 import anthropic
 
@@ -43,6 +43,7 @@ from agora.providers.base import (
     ToolDefinition,
 )
 from agora.providers.factory import create_provider
+from agora.voice.streaming import StreamingVoiceParser, VoiceStreamEvent
 from agora.core.compaction import (
     auto_compact_if_needed,
     clear_tool_results,
@@ -456,7 +457,11 @@ class AgentRuntime:
         blocks = await self.assemble_system_prompt_blocks()
         return "\n\n---\n\n".join(b["text"] for b in blocks)
 
-    async def assemble_system_prompt_blocks(self) -> list[dict[str, Any]]:
+    async def assemble_system_prompt_blocks(
+        self,
+        *,
+        voice_mode_override: bool | None = None,
+    ) -> list[dict[str, Any]]:
         """Build the system prompt as structured blocks with cache hints.
 
         Returns a list of dicts, each with:
@@ -469,7 +474,21 @@ class AgentRuntime:
         calls. Only dynamic blocks (pending bus messages) are recomputed.
 
         Inspired by Claude Code's SYSTEM_PROMPT_DYNAMIC_BOUNDARY pattern.
+
+        Args:
+            voice_mode_override: Per-call voice-mode toggle. When ``None``
+                (callers that don't pass it, including the non-streaming
+                :meth:`send_message` path) the legacy ``self.voice_mode``
+                constructor flag governs. When ``True`` or ``False`` the
+                argument is authoritative for this call and the
+                constructor flag is ignored. Phase 7.3a's per-request
+                voice mode lives here — see :meth:`send_message_streaming`.
         """
+        if voice_mode_override is None:
+            voice_mode = self.voice_mode
+        else:
+            voice_mode = voice_mode_override
+
         static_parts: list[str] = []
 
         # 1. Base system prompt (from YAML config) — STATIC
@@ -484,7 +503,7 @@ class AgentRuntime:
                 static_parts.append(workspace_prompt)
 
         # 3. Voice mode instructions — STATIC when active
-        if self.voice_mode:
+        if voice_mode:
             static_parts.append(VOICE_MODE_INSTRUCTIONS)
 
         # 4. Agent registry — STATIC (changes only when agents added/removed)
@@ -1154,13 +1173,52 @@ class AgentRuntime:
     # Core send/receive — streaming mode
     # -----------------------------------------------------------------
 
+    # @overload stubs for Phase 7.3a — see the impl docstring below for
+    # the full yield contract. The narrowed return types let mypy
+    # check the consumer end too: a Literal[False] (or omitted) call
+    # site treats chunks as ``str``; a Literal[True] call site treats
+    # chunks as ``VoiceStreamEvent``. A non-literal ``bool`` call site
+    # falls through to the impl signature and gets the ``str |
+    # VoiceStreamEvent`` union, which is the correct widening.
+
+    @overload
+    def send_message_streaming(
+        self,
+        user_input: str,
+        attachments: list[Attachment] | None = ...,
+        triggering_event_id: str | None = ...,
+        ephemeral: bool = ...,
+        voice_mode: Literal[False] = False,
+    ) -> AsyncGenerator[str, None]: ...
+
+    @overload
+    def send_message_streaming(
+        self,
+        user_input: str,
+        attachments: list[Attachment] | None = ...,
+        triggering_event_id: str | None = ...,
+        ephemeral: bool = ...,
+        voice_mode: Literal[True] = ...,
+    ) -> AsyncGenerator[VoiceStreamEvent, None]: ...
+
+    @overload
+    def send_message_streaming(
+        self,
+        user_input: str,
+        attachments: list[Attachment] | None = ...,
+        triggering_event_id: str | None = ...,
+        ephemeral: bool = ...,
+        voice_mode: bool = ...,
+    ) -> AsyncGenerator[str | VoiceStreamEvent, None]: ...
+
     async def send_message_streaming(
         self,
         user_input: str,
         attachments: list[Attachment] | None = None,
         triggering_event_id: str | None = None,
         ephemeral: bool = False,
-    ) -> AsyncGenerator[str, None]:
+        voice_mode: bool = False,
+    ) -> AsyncGenerator[str | VoiceStreamEvent, None]:
         """Send a user message with true token-by-token streaming.
 
         Uses the provider's streaming API. Tool-use rounds are handled
@@ -1176,8 +1234,45 @@ class AgentRuntime:
                 wake-up; persisted on the AgentExecution row.
             ephemeral: When True, suppresses writes to the conversations
                 table (see "Ephemeral wake-ups" below).
+            voice_mode: Per-request voice-mode toggle (Phase 7.3a). See
+                "Yield contract" below for the type-branching behaviour.
+                This parameter is authoritative — the constructor-level
+                ``self.voice_mode`` flag does NOT govern this method's
+                behaviour. This is the load-bearing property for Phase 6
+                daemon-compat: an event-driven daemon never passes
+                ``voice_mode`` and therefore always gets non-voice
+                output even on a runtime that was constructed with
+                ``voice_mode=True``.
 
-        Yields individual text deltas as the provider produces them.
+        Yield contract (Phase 7.3a — input spec for 7.3b consumer):
+
+            * ``voice_mode=False`` (default): yields ``str`` text
+              deltas, exactly as it did pre-Phase-7. No parser
+              instantiated, no event wrapping. Byte-identical to the
+              Phase 5 streaming behaviour. The full Phase 6 daemon
+              path runs here. Type-narrowed by the ``Literal[False]``
+              overload above.
+            * ``voice_mode=True``: yields
+              :class:`agora.voice.streaming.VoiceStreamEvent`
+              instances. One :class:`StreamingVoiceParser` is
+              instantiated per call and fed the streamed assistant
+              text deltas (only — tool-call arguments and tool result
+              content are NEVER fed to the parser, per design §12 R5).
+              The parser sees the concatenated assistant text across
+              all tool-use rounds, in order. ``parser.finalize()`` is
+              invoked exactly once after the final assistant turn and
+              its events are yielded. Lifecycle event order across
+              the full response: any number of ``display_text``
+              events interleaved with ``ack_*`` / ``progress_*`` /
+              ``summary_*`` lifecycle triples, in the order the model
+              emits them. The voice-instructions block is also
+              injected into the system prompt for this call only.
+              Type-narrowed by the ``Literal[True]`` overload above.
+
+        In voice mode EVERY yielded chunk is a ``VoiceStreamEvent`` —
+        including ``display_text`` events for content outside the
+        voice tags. Consumers dispatch on ``chunk.type`` to route
+        each event to the right channel, not on ``isinstance``.
 
         Wake-up bracketing: see send_message docstring. The streaming
         variant's finally block fires whether the consumer iterates to
@@ -1193,9 +1288,84 @@ class AgentRuntime:
         the durable artifact; the decision itself is recorded
         separately (e.g. via a bus message).
 
-        Usage:
+        Usage — non-voice mode (default, plain text streaming):
+
             async for chunk in runtime.send_message_streaming("Hello"):
-                print(chunk, end="", flush=True)
+                print(chunk, end="", flush=True)   # chunk: str
+
+        Usage — voice mode (Phase 7.3b consumer pattern; dispatch on
+        ``chunk.type``, NOT on isinstance — see note above about
+        display_text being a VoiceStreamEvent too):
+
+            async for chunk in runtime.send_message_streaming(
+                "Hi", voice_mode=True,
+            ):
+                # chunk: VoiceStreamEvent — always, including
+                # display_text events for the visible body.
+                if chunk.type == "display_text":
+                    chat_bubble.append(chunk.content)
+                elif chunk.type in (
+                    "ack_open", "ack_text", "ack_close",
+                ):
+                    ack_channel.route(chunk)
+                elif chunk.type in (
+                    "progress_open", "progress_text", "progress_close",
+                ):
+                    progress_channel.route(chunk)
+                elif chunk.type in (
+                    "summary_open", "summary_text", "summary_close",
+                ):
+                    summary_channel.route(chunk)
+        """
+        # Early-branch dispatcher. The voice_mode=False path is
+        # delegated to the internal impl unchanged, so the diff
+        # against pre-Phase-7 is minimal and the non-voice yield
+        # behaviour is provably untouched.
+        if not voice_mode:
+            async for chunk in self._stream_message_impl(
+                user_input,
+                attachments=attachments,
+                triggering_event_id=triggering_event_id,
+                ephemeral=ephemeral,
+                voice_mode=False,
+            ):
+                yield chunk
+            return
+
+        # voice_mode=True: wrap the impl's str yields through one
+        # per-call StreamingVoiceParser. The parser is local to this
+        # call — no state leakage between consecutive calls or across
+        # agents, even when the same runtime instance services many.
+        parser = StreamingVoiceParser()
+        async for chunk in self._stream_message_impl(
+            user_input,
+            attachments=attachments,
+            triggering_event_id=triggering_event_id,
+            ephemeral=ephemeral,
+            voice_mode=True,
+        ):
+            for event in parser.feed(chunk):
+                yield event
+        for event in parser.finalize():
+            yield event
+
+    async def _stream_message_impl(
+        self,
+        user_input: str,
+        *,
+        attachments: list[Attachment] | None,
+        triggering_event_id: str | None,
+        ephemeral: bool,
+        voice_mode: bool,
+    ) -> AsyncGenerator[str, None]:
+        """Internal streaming impl shared by both modes.
+
+        Yields ``str`` regardless of ``voice_mode``. The flag here
+        only controls per-request prompt injection of
+        :data:`VOICE_MODE_INSTRUCTIONS`. The public
+        :meth:`send_message_streaming` wraps these str chunks through
+        :class:`StreamingVoiceParser` when ``voice_mode=True``; that
+        keeps the parser concern out of the tool-loop body.
         """
         await self._ensure_provider()
 
@@ -1228,8 +1398,13 @@ class AgentRuntime:
                     compact_result.post_compact_tokens,
                 )
 
-            # Build messages for API call (with cache-aware system prompt)
-            system_prompt_blocks = await self.assemble_system_prompt_blocks()
+            # Build messages for API call (with cache-aware system prompt).
+            # Phase 7.3a: the per-call voice_mode parameter authoritatively
+            # governs the voice-instructions injection — the constructor-
+            # level self.voice_mode is bypassed for this call.
+            system_prompt_blocks = await self.assemble_system_prompt_blocks(
+                voice_mode_override=voice_mode,
+            )
             system_prompt = "\n\n---\n\n".join(b["text"] for b in system_prompt_blocks)
             messages = list(self._history)
             api_messages = self._prepare_messages_for_api(messages)
