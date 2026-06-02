@@ -37,7 +37,7 @@ from agora.core.database import Database
 from agora.core.orchestrator import Orchestrator
 from agora.core.registry import AgentRegistry
 from agora.voice_shim.auth import verify_request_auth
-from agora.voice_shim.streaming import sse_chunk, sse_done, sse_stop_chunk
+from agora.voice_shim.streaming import stream_runtime_with_cancellation
 from agora.voice_shim.translation import (
     extract_latest_user_message,
     openai_error,
@@ -226,56 +226,37 @@ async def _handle_chat_completion(request: Request) -> Any:
 
     agent_id = resolve_agent_id(model, registry)
     prompt = extract_latest_user_message(messages)
-    requested_voice_mode = parse_voice_mode(extra_body)
-
-    # Phase 7.4a contract: parse + LOG the flag but always downcast
-    # to False before invoking the runtime. Voice translation lands
-    # in 7.4b on top of this exact code path.
-    if requested_voice_mode:
-        logger.info(
-            "voice-shim: voice_mode=true requested for %s — parsed and "
-            "logged but NOT honoured in 7.4a (downcast to False).",
-            agent_id,
-        )
+    voice_mode = parse_voice_mode(extra_body)
 
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     logger.info(
         "voice-shim: chat completion %s → %s (%d chars prompt, "
-        "voice_mode_requested=%s)",
-        completion_id, agent_id, len(prompt), requested_voice_mode,
+        "voice_mode=%s)",
+        completion_id, agent_id, len(prompt), voice_mode,
     )
 
     runtime = await orchestrator.get_runtime(agent_id)
 
-    async def _generate() -> AsyncIterator[str]:
-        try:
-            async for chunk in runtime.send_message_streaming(
-                prompt, voice_mode=False,
-            ):
-                # 7.4a invariant: voice_mode=False on the runtime call
-                # means every yield is a `str`. Forward each verbatim.
-                if isinstance(chunk, str) and chunk:
-                    yield sse_chunk(
-                        chunk,
-                        completion_id=completion_id,
-                        model=agent_id,
-                    )
-            yield sse_stop_chunk(
-                completion_id=completion_id, model=agent_id,
-            )
-            yield sse_done()
-        except Exception:
-            logger.exception(
-                "voice-shim stream %s failed during generation",
-                completion_id,
-            )
-            # If the generator raises mid-stream, FastAPI closes the
-            # response. The client sees a truncated SSE stream — that's
-            # the right shape for streaming errors per the SSE spec.
-            raise
+    # Phase 7.4b: voice_mode is now honoured. The runtime's @overload
+    # narrows the yield type based on the flag; the streaming module
+    # owns the branching from there (channel-filter + word-boundary
+    # buffer in voice mode; verbatim str forwarding in non-voice).
+    # Both modes get the cancellation hook — the only additive change
+    # to the 7.4a non-voice output path.
+    def _runtime_call():
+        return runtime.send_message_streaming(
+            prompt, voice_mode=voice_mode,
+        )
 
     return StreamingResponse(
-        _generate(), media_type="text/event-stream",
+        stream_runtime_with_cancellation(
+            request=request,
+            runtime_call=_runtime_call,
+            voice_mode=voice_mode,
+            completion_id=completion_id,
+            model=agent_id,
+        ),
+        media_type="text/event-stream",
     )
 
 

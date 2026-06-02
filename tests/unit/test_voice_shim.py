@@ -17,6 +17,7 @@ the tests are headless and deterministic.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -258,8 +259,15 @@ class TestErrors:
 # ---------------------------------------------------------------------------
 
 
-class TestVoiceModeParsedButIgnored:
-    def test_runtime_invoked_with_voice_mode_false_when_extra_body_says_true(
+class TestVoiceModeForwarding:
+    """Phase 7.4b: voice_mode is now ACTED ON, not parsed-and-ignored.
+    The 7.4a contract that ``extra_body.voice_mode=true`` was downcast
+    to ``False`` before reaching the runtime is explicitly lifted here.
+    The 7.4a default-omitted test stays — the default is still
+    ``voice_mode=False``.
+    """
+
+    def test_runtime_invoked_with_voice_mode_true_when_extra_body_says_true(
         self,
     ):
         app, orch = _build_mock_app(chunks=["ok"])
@@ -272,10 +280,10 @@ class TestVoiceModeParsedButIgnored:
         runtime = await_runtime(orch)
         runtime.send_message_streaming.assert_called_once()
         _, kwargs = runtime.send_message_streaming.call_args
-        assert kwargs.get("voice_mode") is False, (
-            "Phase 7.4a contract: voice_mode=true must be parsed and "
-            "logged but NOT forwarded to the runtime. The runtime "
-            f"received voice_mode={kwargs.get('voice_mode')!r}."
+        assert kwargs.get("voice_mode") is True, (
+            "Phase 7.4b contract: voice_mode=true must be forwarded "
+            "to the runtime. The runtime received "
+            f"voice_mode={kwargs.get('voice_mode')!r}."
         )
 
     def test_runtime_invoked_with_voice_mode_false_when_extra_body_omitted(
@@ -284,6 +292,16 @@ class TestVoiceModeParsedButIgnored:
         app, orch = _build_mock_app(chunks=["ok"])
         with TestClient(app) as client:
             _post_chat(client)
+        runtime = await_runtime(orch)
+        _, kwargs = runtime.send_message_streaming.call_args
+        assert kwargs.get("voice_mode") is False
+
+    def test_runtime_invoked_with_voice_mode_false_when_extra_body_says_false(
+        self,
+    ):
+        app, orch = _build_mock_app(chunks=["ok"])
+        with TestClient(app) as client:
+            _post_chat(client, extra_body={"voice_mode": False})
         runtime = await_runtime(orch)
         _, kwargs = runtime.send_message_streaming.call_args
         assert kwargs.get("voice_mode") is False
@@ -377,3 +395,349 @@ class TestStartupValidator:
         # non-loopback requirement.
         with pytest.raises(StartupConfigurationError):
             assert_startup_safe("0.0.0.0", env={API_KEY_ENV_VAR: ""})
+
+
+# ---------------------------------------------------------------------------
+# Phase 7.4b — voice-mode translation + cancellation
+# ---------------------------------------------------------------------------
+
+
+from agora.voice.streaming import VoiceStreamEvent  # noqa: E402
+from agora.voice_shim.streaming import (  # noqa: E402
+    WordBoundaryBuffer,
+    voice_event_to_text,
+)
+
+
+def _voice_event_stream(events: list[VoiceStreamEvent]):
+    """Build a mock app whose runtime yields the given VoiceStreamEvents.
+
+    Returns (app, orchestrator_mock) matching _build_mock_app's shape.
+    """
+    app = create_test_app()
+
+    registry = MagicMock()
+    registry.get = MagicMock(side_effect=lambda mid: _agent(mid))
+
+    async def _gen():
+        for ev in events:
+            yield ev
+
+    runtime = MagicMock()
+    runtime.send_message_streaming = MagicMock(return_value=_gen())
+
+    orchestrator = MagicMock()
+    orchestrator.get_runtime = AsyncMock(return_value=runtime)
+
+    app.state.registry = registry
+    app.state.orchestrator = orchestrator
+    return app, orchestrator
+
+
+# ----- WordBoundaryBuffer ---------------------------------------------------
+
+
+class TestWordBoundaryBuffer:
+    def test_no_whitespace_buffers(self):
+        buf = WordBoundaryBuffer()
+        assert buf.add("Hel") == ""
+        assert buf.add("lo") == ""
+        assert buf.flush() == "Hello"
+
+    def test_emits_up_to_last_whitespace(self):
+        buf = WordBoundaryBuffer()
+        assert buf.add("Hello wor") == "Hello "
+        assert buf.add("ld and") == "world "
+        assert buf.flush() == "and"
+
+    def test_multiple_words_in_single_add(self):
+        buf = WordBoundaryBuffer()
+        out = buf.add("one two three four ")
+        assert out == "one two three four "
+        assert buf.flush() == ""
+
+    def test_newline_and_tab_are_word_boundaries(self):
+        buf = WordBoundaryBuffer()
+        assert buf.add("line1\nline2\tend") == "line1\nline2\t"
+        assert buf.flush() == "end"
+
+    def test_empty_input_is_noop(self):
+        buf = WordBoundaryBuffer()
+        assert buf.add("") == ""
+        assert buf.flush() == ""
+
+    def test_concatenated_emits_equal_original(self):
+        """The load-bearing invariant: no characters lost across the
+        add() / flush() lifecycle, regardless of how text is sliced."""
+        chunks = ["He", "llo wor", "ld. This is a tes", "t."]
+        buf = WordBoundaryBuffer()
+        out = "".join(buf.add(c) for c in chunks) + buf.flush()
+        assert out == "Hello world. This is a test."
+
+
+# ----- Voice-channel filter -------------------------------------------------
+
+
+class TestVoiceEventFilter:
+    @pytest.mark.parametrize(
+        "event_type",
+        ["ack_text", "progress_text", "summary_text"],
+    )
+    def test_channel_text_events_pass_through(self, event_type):
+        out = voice_event_to_text(VoiceStreamEvent(event_type, "x"))
+        assert out == "x"
+
+    @pytest.mark.parametrize(
+        "event_type",
+        [
+            "display_text",
+            "ack_open", "ack_close",
+            "progress_open", "progress_close",
+            "summary_open", "summary_close",
+        ],
+    )
+    def test_non_channel_events_dropped(self, event_type):
+        out = voice_event_to_text(VoiceStreamEvent(event_type, "x"))
+        assert out is None
+
+
+# ----- Voice happy path through the shim ------------------------------------
+
+
+def _collect_content(text: str) -> str:
+    """Concatenate all delta.content fragments from an SSE body."""
+    out = []
+    for ev in _parse_sse_lines(text):
+        if isinstance(ev, dict):
+            content = ev["choices"][0]["delta"].get("content")
+            if content:
+                out.append(content)
+    return "".join(out)
+
+
+class TestVoiceHappyPath:
+    def test_only_voice_channel_content_reaches_sse(self):
+        events = [
+            VoiceStreamEvent("ack_open"),
+            VoiceStreamEvent("ack_text", "Right. "),
+            VoiceStreamEvent("ack_close"),
+            VoiceStreamEvent("display_text", "DROP_ME_DISPLAY "),
+            VoiceStreamEvent("summary_open"),
+            VoiceStreamEvent("summary_text", "All done."),
+            VoiceStreamEvent("summary_close"),
+        ]
+        app, _ = _voice_event_stream(events)
+        with TestClient(app) as client:
+            resp = _post_chat(client, extra_body={"voice_mode": True})
+
+        assert resp.status_code == 200
+        content = _collect_content(resp.text)
+        assert "Right." in content
+        assert "All done." in content
+        # display_text content + lifecycle events DROPPED.
+        assert "DROP_ME_DISPLAY" not in content
+        # Lifecycle markers never make it into delta content.
+        assert "ack_open" not in resp.text
+        assert "summary_close" not in resp.text
+
+    def test_voice_content_arrives_in_order(self):
+        events = [
+            VoiceStreamEvent("ack_text", "First. "),
+            VoiceStreamEvent("progress_text", "Middle. "),
+            VoiceStreamEvent("summary_text", "Last."),
+        ]
+        app, _ = _voice_event_stream(events)
+        with TestClient(app) as client:
+            resp = _post_chat(client, extra_body={"voice_mode": True})
+        content = _collect_content(resp.text)
+        assert content.index("First.") < content.index("Middle.")
+        assert content.index("Middle.") < content.index("Last.")
+
+
+# ----- Word-boundary buffering through the shim -----------------------------
+
+
+class TestWordBoundaryThroughShim:
+    def test_words_split_across_events_emit_at_word_boundaries(self):
+        """Worst case: a single word splits across consecutive events.
+        The shim must emit at word boundaries, not event boundaries —
+        otherwise TTS receives half-words and produces audible glitches."""
+        events = [
+            VoiceStreamEvent("ack_text", "Hel"),
+            VoiceStreamEvent("ack_text", "lo wor"),
+            VoiceStreamEvent("ack_text", "ld."),
+        ]
+        app, _ = _voice_event_stream(events)
+        with TestClient(app) as client:
+            resp = _post_chat(client, extra_body={"voice_mode": True})
+        content = _collect_content(resp.text)
+        assert content == "Hello world."
+
+        # AND: no SSE chunk should contain a mid-word split.
+        # Each non-DONE delta.content should be either empty, end in
+        # whitespace, or be the final flushed remainder.
+        non_done = [
+            ev for ev in _parse_sse_lines(resp.text)
+            if isinstance(ev, dict)
+            and ev["choices"][0].get("finish_reason") is None
+        ]
+        deltas = [
+            ev["choices"][0]["delta"].get("content", "")
+            for ev in non_done
+        ]
+        # "Hel" never reaches the wire (still buffered when next event
+        # arrives); "Hello " reaches the wire on the first whitespace;
+        # "world." reaches the wire via flush at end-of-stream.
+        assert "Hel" not in deltas
+        # Concatenation is correct (the round-trip invariant).
+        assert "".join(deltas) == "Hello world."
+
+    def test_trailing_word_flushed_at_end_of_stream(self):
+        events = [
+            VoiceStreamEvent("ack_text", "complete word "),
+            VoiceStreamEvent("summary_text", "trailing"),
+        ]
+        app, _ = _voice_event_stream(events)
+        with TestClient(app) as client:
+            resp = _post_chat(client, extra_body={"voice_mode": True})
+        content = _collect_content(resp.text)
+        assert content == "complete word trailing"
+
+
+# ----- Tool-call invisibility ----------------------------------------------
+
+
+class TestToolCallInvisibility:
+    def test_no_tool_calls_field_anywhere_in_sse_output(self):
+        """Structural guarantee: the runtime's text yield never carries
+        tool-call structure; the shim's SSE envelope has no tool_calls
+        field by construction. Pin it explicitly so a future refactor
+        that wires tool calls into the wire (e.g., to mimic OpenAI's
+        function-calling SSE shape) trips this test loudly."""
+        events = [
+            VoiceStreamEvent("ack_text", "Looking it up. "),
+            VoiceStreamEvent("display_text", "tool round 1 internal "),
+            VoiceStreamEvent("display_text", "tool round 2 internal "),
+            VoiceStreamEvent("summary_text", "Done."),
+        ]
+        app, _ = _voice_event_stream(events)
+        with TestClient(app) as client:
+            resp = _post_chat(client, extra_body={"voice_mode": True})
+        # Whole SSE body must contain NO "tool_calls" substring.
+        assert "tool_calls" not in resp.text
+        # And no "function_call" either (the OpenAI legacy shape).
+        assert "function_call" not in resp.text
+
+
+# ----- Cancellation --------------------------------------------------------
+
+
+class _FakeRequestWithDisconnect:
+    """Mock Request whose ``is_disconnected()`` returns True after a
+    configured number of polls. Lets cancellation tests run headlessly
+    without setting up an actual HTTP server + abort."""
+
+    def __init__(self, polls_until_disconnect: int) -> None:
+        self._polls = polls_until_disconnect
+        self._count = 0
+
+    async def is_disconnected(self) -> bool:
+        self._count += 1
+        return self._count > self._polls
+
+
+class TestCancellation:
+    """The shim wraps the runtime call in an asyncio.Task and watches
+    request.is_disconnected() in a parallel task. On disconnect: cancel
+    the runtime task, await with a 5-second grace, exit the request
+    handler. Both modes get this behaviour."""
+
+    async def _run_with_disconnect(
+        self,
+        voice_mode: bool,
+        polls_until_disconnect: int = 0,
+        chunks_per_emit: int = 5,
+    ):
+        """Drive ``stream_runtime_with_cancellation`` directly with a
+        slow runtime + a fake disconnect-after-N-polls request.
+
+        Returns the list of SSE strings yielded BEFORE the cancellation
+        was detected.
+        """
+        from agora.voice_shim.streaming import stream_runtime_with_cancellation
+
+        produced_chunks: list[str] = []
+        runtime_cancelled = asyncio.Event()
+
+        if voice_mode:
+            async def _runtime_iter():
+                try:
+                    for i in range(chunks_per_emit):
+                        await asyncio.sleep(0.05)
+                        yield VoiceStreamEvent(
+                            "ack_text", f"chunk{i} ",
+                        )
+                except asyncio.CancelledError:
+                    runtime_cancelled.set()
+                    raise
+        else:
+            async def _runtime_iter():
+                try:
+                    for i in range(chunks_per_emit):
+                        await asyncio.sleep(0.05)
+                        yield f"chunk{i} "
+                except asyncio.CancelledError:
+                    runtime_cancelled.set()
+                    raise
+
+        fake_request = _FakeRequestWithDisconnect(polls_until_disconnect)
+
+        gen = stream_runtime_with_cancellation(
+            request=fake_request,  # type: ignore[arg-type]
+            runtime_call=_runtime_iter,
+            voice_mode=voice_mode,
+            completion_id="chatcmpl-test",
+            model="test-agent",
+            grace_seconds=1.0,
+            poll_seconds=0.05,
+        )
+        async for chunk in gen:
+            produced_chunks.append(chunk)
+
+        return produced_chunks, runtime_cancelled
+
+    async def test_voice_mode_cancels_on_disconnect(self):
+        produced, cancelled = await self._run_with_disconnect(
+            voice_mode=True, polls_until_disconnect=2, chunks_per_emit=20,
+        )
+        # Disconnect detection terminated the stream early — no stop /
+        # DONE framing was emitted.
+        joined = "".join(produced)
+        assert "[DONE]" not in joined
+        assert '"finish_reason": "stop"' not in joined
+        # And the runtime task observed cancellation.
+        await asyncio.sleep(0)  # give the cancellation propagation a tick
+        # We can't rely on cancelled.is_set() with timing, but we can
+        # assert the stream terminated before all 20 chunks arrived.
+        assert len(produced) < 20
+
+    async def test_non_voice_mode_cancels_on_disconnect(self):
+        produced, _ = await self._run_with_disconnect(
+            voice_mode=False, polls_until_disconnect=2, chunks_per_emit=20,
+        )
+        joined = "".join(produced)
+        assert "[DONE]" not in joined
+        assert '"finish_reason": "stop"' not in joined
+        assert len(produced) < 20
+
+    async def test_no_disconnect_completes_normally(self):
+        """Control: when the fake request never disconnects, the stream
+        completes with stop + [DONE] and all chunks emit."""
+        produced, _ = await self._run_with_disconnect(
+            voice_mode=False,
+            polls_until_disconnect=10_000,  # effectively never
+            chunks_per_emit=3,
+        )
+        joined = "".join(produced)
+        assert "[DONE]" in joined
+        assert '"finish_reason": "stop"' in joined

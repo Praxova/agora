@@ -180,3 +180,86 @@ class TestVoiceShimE2E:
             await orchestrator.release_all()
         finally:
             await db.close()
+
+    async def test_voice_mode_path_against_real_orchestrator(self):
+        """Phase 7.4b — voice_mode=true honoured end-to-end.
+
+        The mock provider's text contains literal ``<voice_ack>...``
+        and ``<voice_summary>...`` tags. The runtime's Phase 7.1
+        StreamingVoiceParser (active when voice_mode=True) splits
+        those into VoiceStreamEvent instances. The shim's voice
+        channel filter + word-boundary buffer assemble them into
+        OpenAI SSE chunks of voice-channel content only.
+
+        Verifies:
+        - voice_mode=true reaches the runtime;
+        - only ack + summary content appears in SSE;
+        - display content between tags does NOT appear in SSE;
+        - chunks emit at word boundaries.
+        """
+        db, registry, bus = await _make_runtime_environment()
+        try:
+            orchestrator = Orchestrator(db=db, registry=registry, bus=bus)
+
+            spoken_response = (
+                "<voice_ack>Right, checking now.</voice_ack> "
+                "Visible body that should NOT appear in voice SSE. "
+                "<voice_summary>All systems healthy.</voice_summary>"
+            )
+            mock = MockProvider(
+                ProviderConfig(provider_type="mock", model="m"),
+                responses=[(spoken_response, [])],
+            )
+            real_get_runtime = orchestrator.get_runtime
+
+            async def _stubbed_get_runtime(agent_id: str):
+                runtime = await real_get_runtime(agent_id)
+                runtime.provider = mock
+                runtime._provider_connected = True
+                return runtime
+
+            orchestrator.get_runtime = _stubbed_get_runtime  # type: ignore[assignment]
+
+            app = create_test_app()
+            app.state.db = db
+            app.state.registry = registry
+            app.state.bus = bus
+            app.state.orchestrator = orchestrator
+
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://shim",
+            ) as client:
+                resp = await client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "e2e-shim-agent",
+                        "messages": [
+                            {"role": "user", "content": "Status check."},
+                        ],
+                        "stream": True,
+                        "extra_body": {"voice_mode": True},
+                    },
+                )
+
+            assert resp.status_code == 200
+            events = _parse_sse(resp.text)
+            assert events[-1] == "[DONE]"
+
+            content = "".join(
+                ev["choices"][0]["delta"].get("content", "")
+                for ev in events
+                if isinstance(ev, dict)
+                and ev["choices"][0].get("finish_reason") is None
+            )
+            # Voice-channel content arrives.
+            assert "Right," in content
+            assert "All systems healthy." in content
+            # Display content + lifecycle markers DO NOT.
+            assert "Visible body" not in content
+            assert "<voice_ack>" not in content
+            assert "<voice_summary>" not in content
+
+            await orchestrator.release_all()
+        finally:
+            await db.close()
