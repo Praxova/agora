@@ -1,0 +1,289 @@
+"""FastAPI app for the Phase 7.4 voice shim — non-voice path complete.
+
+This module builds a FastAPI application that exposes
+``POST /v1/chat/completions`` and streams Agora agent responses back
+in the OpenAI Chat Completions SSE format. The 7.4a iteration:
+
+  - Resolves ``model`` → ``agent_id`` via the registry.
+  - Extracts the latest user message from ``messages``.
+  - Rejects ``stream=false`` (streaming-only release).
+  - Parses ``extra_body.voice_mode`` for visibility but always
+    invokes the runtime with ``voice_mode=False``.
+  - Streams runtime ``str`` yields as OpenAI SSE chunks, ending with
+    a stop chunk + ``[DONE]``.
+  - Authenticates every request when ``AGORA_VOICE_SHIM_API_KEY`` is
+    set; refuses to start on a non-loopback bind without the env var
+    (auth module enforces this at startup, the CLI catches the
+    exception).
+
+7.4b plugs voice-mode translation into the streaming loop here
+without touching the request path or auth.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from agora.core.bus import MessageBus
+from agora.core.config import AGENTS_CONFIG_DIR, DATABASE_URL
+from agora.core.database import Database
+from agora.core.orchestrator import Orchestrator
+from agora.core.registry import AgentRegistry
+from agora.voice_shim.auth import verify_request_auth
+from agora.voice_shim.streaming import sse_chunk, sse_done, sse_stop_chunk
+from agora.voice_shim.translation import (
+    extract_latest_user_message,
+    openai_error,
+    parse_voice_mode,
+    require_streaming,
+    resolve_agent_id,
+)
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Lifespan
+# ---------------------------------------------------------------------------
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Bring up one shared ``Orchestrator`` per shim process.
+
+    Phase 7.4a locked decision Q3: the shim instantiates its own
+    Orchestrator against the shared Postgres + bus. State sharing
+    with the GUI / other shim processes is at the database layer
+    only — each process holds its own in-memory runtime registry,
+    MCP managers, etc.
+    """
+    db = Database(DATABASE_URL)
+    await db.connect()
+    registry = AgentRegistry(db)
+    await registry.load_from_directory(AGENTS_CONFIG_DIR)
+    bus = MessageBus(db)
+    orchestrator = Orchestrator(db=db, registry=registry, bus=bus)
+
+    app.state.db = db
+    app.state.registry = registry
+    app.state.bus = bus
+    app.state.orchestrator = orchestrator
+
+    logger.info(
+        "voice-shim startup complete — %d agent(s) loaded",
+        len(registry.list_agents()),
+    )
+    try:
+        yield
+    finally:
+        logger.info("voice-shim shutting down")
+        try:
+            await orchestrator.release_all()
+        except Exception:
+            logger.exception("error releasing orchestrator")
+        try:
+            await db.close()
+        except Exception:
+            logger.exception("error closing database")
+
+
+# ---------------------------------------------------------------------------
+# App + endpoint
+# ---------------------------------------------------------------------------
+
+
+def _attach_routes(app: FastAPI) -> None:
+    """Install routes + exception handler on an existing FastAPI app.
+
+    Factored so :func:`create_app` (production, with the real
+    lifespan) and :func:`create_test_app` (tests, no lifespan) share
+    one route definition.
+    """
+
+    @app.exception_handler(HTTPException)
+    async def _http_exception(
+        request: Request, exc: HTTPException,
+    ) -> JSONResponse:
+        """Custom HTTPException handler that unwraps OpenAI-shaped
+        detail bodies.
+
+        FastAPI's default behaviour wraps ``detail`` in
+        ``{"detail": ...}``. OpenAI clients (and Unmute) expect the
+        body to be ``{"error": {...}}`` at the top level. When our
+        ``openai_error()`` helper raises HTTPException with
+        ``detail={"error": {...}}``, this handler returns the detail
+        verbatim instead of wrapping it. Other detail shapes fall
+        back to FastAPI's default envelope.
+        """
+        detail = exc.detail
+        if isinstance(detail, dict) and "error" in detail:
+            return JSONResponse(status_code=exc.status_code, content=detail)
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": detail},
+            headers=getattr(exc, "headers", None),
+        )
+
+    @app.exception_handler(Exception)
+    async def _unhandled(
+        request: Request, exc: Exception,
+    ) -> JSONResponse:
+        logger.exception("voice-shim unhandled error: %s", exc)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": {
+                    "message": "Internal voice-shim error.",
+                    "type": "server_error",
+                    "code": "internal_error",
+                }
+            },
+        )
+
+    @app.post(
+        "/v1/chat/completions",
+        dependencies=[Depends(verify_request_auth)],
+    )
+    async def chat_completions(request: Request) -> Any:
+        return await _handle_chat_completion(request)
+
+
+def create_app() -> FastAPI:
+    """Build the production FastAPI app with the real Orchestrator
+    lifespan. uvicorn imports the module-level ``app`` below, which
+    invokes this factory."""
+    app = FastAPI(
+        title="Agora Voice Shim",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    _attach_routes(app)
+    return app
+
+
+def create_test_app() -> FastAPI:
+    """Build a FastAPI app WITHOUT the production lifespan.
+
+    Tests instantiate this, then attach mocked orchestrator + registry
+    via ``app.state``. No DB connection, no agent-YAML loading.
+    """
+    app = FastAPI(
+        title="Agora Voice Shim (test)",
+        version="0.1.0",
+    )
+    _attach_routes(app)
+    return app
+
+
+async def _handle_chat_completion(request: Request) -> Any:
+    """Validate the incoming OpenAI request, invoke the orchestrator,
+    and return a ``StreamingResponse`` of SSE chunks.
+
+    All validation failures raise ``HTTPException`` with OpenAI-shaped
+    bodies; FastAPI surfaces them with the right status code. Runtime
+    errors mid-stream propagate as 500s via the global exception
+    handler.
+    """
+    try:
+        body = await request.json()
+    except Exception as exc:
+        logger.warning("voice-shim received malformed JSON: %s", exc)
+        raise openai_error(
+            status_code=400,
+            message="Request body is not valid JSON.",
+            code="invalid_json",
+        ) from exc
+
+    if not isinstance(body, dict):
+        raise openai_error(
+            status_code=400,
+            message="Request body must be a JSON object.",
+            code="invalid_request",
+        )
+
+    model = body.get("model", "")
+    messages = body.get("messages", [])
+    stream_flag = body.get("stream", False)
+    extra_body = body.get("extra_body")
+
+    require_streaming(stream_flag)
+    if not isinstance(messages, list):
+        raise openai_error(
+            status_code=400,
+            message="'messages' must be a list.",
+            code="invalid_messages",
+        )
+
+    registry: AgentRegistry = request.app.state.registry
+    orchestrator: Orchestrator = request.app.state.orchestrator
+
+    agent_id = resolve_agent_id(model, registry)
+    prompt = extract_latest_user_message(messages)
+    requested_voice_mode = parse_voice_mode(extra_body)
+
+    # Phase 7.4a contract: parse + LOG the flag but always downcast
+    # to False before invoking the runtime. Voice translation lands
+    # in 7.4b on top of this exact code path.
+    if requested_voice_mode:
+        logger.info(
+            "voice-shim: voice_mode=true requested for %s — parsed and "
+            "logged but NOT honoured in 7.4a (downcast to False).",
+            agent_id,
+        )
+
+    completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+    logger.info(
+        "voice-shim: chat completion %s → %s (%d chars prompt, "
+        "voice_mode_requested=%s)",
+        completion_id, agent_id, len(prompt), requested_voice_mode,
+    )
+
+    runtime = await orchestrator.get_runtime(agent_id)
+
+    async def _generate() -> AsyncIterator[str]:
+        try:
+            async for chunk in runtime.send_message_streaming(
+                prompt, voice_mode=False,
+            ):
+                # 7.4a invariant: voice_mode=False on the runtime call
+                # means every yield is a `str`. Forward each verbatim.
+                if isinstance(chunk, str) and chunk:
+                    yield sse_chunk(
+                        chunk,
+                        completion_id=completion_id,
+                        model=agent_id,
+                    )
+            yield sse_stop_chunk(
+                completion_id=completion_id, model=agent_id,
+            )
+            yield sse_done()
+        except Exception:
+            logger.exception(
+                "voice-shim stream %s failed during generation",
+                completion_id,
+            )
+            # If the generator raises mid-stream, FastAPI closes the
+            # response. The client sees a truncated SSE stream — that's
+            # the right shape for streaming errors per the SSE spec.
+            raise
+
+    return StreamingResponse(
+        _generate(), media_type="text/event-stream",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Module-level app (uvicorn entry point)
+# ---------------------------------------------------------------------------
+
+# The CLI passes "agora.voice_shim.server:app" to uvicorn so the
+# import is performed once at uvicorn startup, after the auth
+# startup-validation check has already passed.
+app = create_app()
