@@ -913,8 +913,13 @@ class ChatWidget(QWidget):
         logger.info("Creating runtime for %s (first message)", self._agent_id)
         self._runtime = await self._orchestrator.get_runtime(self._agent_id)
 
-        # Sync voice mode state to the runtime
-        self._runtime.voice_mode = self._tts_enabled
+        # Phase 7.3b: voice mode is passed per-call to
+        # send_message_streaming, NOT set on the runtime instance.
+        # The constructor-level flag stays False so daemon-driven
+        # wake-ups on the same runtime never inherit voice behaviour
+        # (Phase 6 daemon-compat — see runtime.py docstring + design
+        # §12 Q3). The per-agent UX preference lives on
+        # self._tts_enabled and is read at each send.
 
         # Wire up tool-call callback so we show tool activity inline
         self._runtime.on_tool_call = self._on_tool_call
@@ -1122,33 +1127,66 @@ class ChatWidget(QWidget):
             bubble = self._add_streaming_bubble()
             first_token = True
 
-            async for chunk in self._runtime.send_message_streaming(
-                text, attachments=attachments
-            ):
-                if first_token:
-                    self._remove_thinking_indicator()
-                    first_token = False
+            # Phase 7.3b: per-request voice_mode. The runtime's
+            # @overload contract narrows the yield type — non-voice
+            # yields str (the byte-identical pre-Phase-7 path); voice
+            # yields VoiceStreamEvent and we route through
+            # InertVoiceSink. Branch once up front rather than per
+            # chunk inside the loop (the prompt's "prefer early
+            # branch" guidance also applies on the consumer side).
+            voice_mode = self._tts_enabled
+            stream = self._runtime.send_message_streaming(
+                text, attachments=attachments, voice_mode=voice_mode,
+            )
 
-                # The runtime yields "\n" between tool rounds
-                # Just append it — tool indicators are added via callback
-                bubble.append_text(chunk)
-                # rangeChanged signal handles auto-scroll — no explicit call needed
+            if voice_mode:
+                from agora.voice.consumer import InertVoiceSink
+                sink = InertVoiceSink()
+                async for event in stream:
+                    if first_token:
+                        self._remove_thinking_indicator()
+                        first_token = False
+                    # InertVoiceSink returns display fragments for
+                    # bubble append and None for voice-channel
+                    # events (which it logs + accumulates). Phase
+                    # 7.3b ships no audio — sink output is observable
+                    # via DEBUG logs and sink.* text accumulators; the
+                    # Kokoro/Unmute audio routing plugs in here in
+                    # Phase 7.4 / 7.6.
+                    bubble_text = sink.consume(event)
+                    if bubble_text is not None:
+                        bubble.append_text(bubble_text)
+                logger.debug(
+                    "voice stream done for %s — ack=%d progress=%d "
+                    "summary=%d display=%d chars",
+                    self._agent_id,
+                    len(sink.ack_text), len(sink.progress_text),
+                    len(sink.summary_text), len(sink.display_text),
+                )
+            else:
+                async for chunk in stream:
+                    if first_token:
+                        self._remove_thinking_indicator()
+                        first_token = False
+                    # The runtime yields "\n" between tool rounds.
+                    # Just append it — tool indicators are added via
+                    # callback. Byte-identical to the pre-Phase-7
+                    # streaming behaviour.
+                    bubble.append_text(chunk)
+                    # rangeChanged signal handles auto-scroll — no
+                    # explicit call needed
 
             # If we never got a token, remove thinking indicator
             if first_token:
                 self._remove_thinking_indicator()
 
-            # Auto-TTS: speak the response if enabled
-            full_response = bubble.get_text()
-            if self._tts_enabled and full_response:
-                from agora.voice import parse_voice_summary
-                display_text, voice_text = parse_voice_summary(full_response)
-                # Update the bubble to show cleaned text (tags stripped)
-                if display_text != full_response:
-                    bubble.set_text(display_text)
-                # Speak the summary (or short response)
-                if voice_text:
-                    asyncio.ensure_future(self._speak_response(voice_text))
+            # Phase 7.3b: the post-hoc parse_voice_summary +
+            # _speak_response block is removed. In voice mode the
+            # InertVoiceSink above already routed the events at
+            # streaming time. In non-voice mode the post-hoc block
+            # was already gated on self._tts_enabled and never ran.
+            # Audio routing (Kokoro / Unmute) returns in Phase 7.4 /
+            # 7.6 via the sink seam, not via this post-hoc parse.
 
         except Exception as e:
             self._remove_thinking_indicator()
@@ -1170,10 +1208,15 @@ class ChatWidget(QWidget):
     # -----------------------------------------------------------------
 
     def _on_tts_toggled(self, checked: bool) -> None:
-        """Toggle auto-TTS for agent responses."""
+        """Toggle auto-TTS for agent responses.
+
+        Phase 7.3b: this updates only the per-agent UX preference
+        (``self._tts_enabled``). The preference is passed to the
+        runtime per-call via the ``voice_mode`` argument on
+        ``send_message_streaming``; it is NOT set on the runtime
+        instance (Phase 6 daemon-compat).
+        """
         self._tts_enabled = checked
-        if self._runtime:
-            self._runtime.voice_mode = checked
         self._tts_btn.setText("🔊 TTS" if checked else "🔇 TTS")
         if checked:
             self._tts_btn.setStyleSheet(
