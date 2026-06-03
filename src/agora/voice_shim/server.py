@@ -154,6 +154,16 @@ def _attach_routes(app: FastAPI) -> None:
     async def chat_completions(request: Request) -> Any:
         return await _handle_chat_completion(request)
 
+    @app.get("/healthz")
+    async def healthz() -> dict[str, str]:
+        # Unauthenticated liveness probe. Used by Phase 7.5's
+        # voice_stack_smoke.sh and by Unmute's container reaching the
+        # shim via host.docker.internal. Intentionally NOT under
+        # verify_request_auth — an operator running curl against
+        # localhost should not need to set the API key just to confirm
+        # the process is up.
+        return {"status": "ok"}
+
 
 def create_app() -> FastAPI:
     """Build the production FastAPI app with the real Orchestrator

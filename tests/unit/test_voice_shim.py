@@ -358,6 +358,18 @@ class TestPerRequestAuth:
         assert resp.status_code == 401
         assert resp.json()["error"]["code"] == "missing_authorization"
 
+    def test_healthz_does_not_require_auth(self, monkeypatch):
+        # Liveness must work without the API key — operator-facing
+        # probes and intra-container reachability checks shouldn't
+        # need a credential. Added in Phase 7.5 alongside the Unmute
+        # stack so scripts/voice_stack_smoke.sh has something to hit.
+        monkeypatch.setenv(API_KEY_ENV_VAR, "super-secret")
+        app, _ = _build_mock_app()
+        with TestClient(app) as client:
+            resp = client.get("/healthz")
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "ok"}
+
 
 # ---------------------------------------------------------------------------
 # Startup validator (function-level — no uvicorn launch)

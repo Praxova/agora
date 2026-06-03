@@ -1,0 +1,189 @@
+# Phase 7.5 — Kyutai STT/TTS + Unmute backend overlay.
+#
+# Stands up the Kyutai voice frontend stack pointing at the native
+# Agora voice-shim (started separately via `agora voice-shim`).
+# Read in conjunction with docs/DEPLOYMENT.md §"Voice Stack (Phase 7)".
+#
+# ---------------------------------------------------------------------
+# UPSTREAM PINNING — read this before bumping versions
+# ---------------------------------------------------------------------
+# As of 2026-06-02, kyutai-labs/unmute publishes NO Docker images
+# (no Docker Hub repo, no GHCR registry, no GitHub release tags).
+# All three services below are BUILT LOCALLY from the operator's
+# clone of the Unmute repo. Reproducibility comes from the upstream
+# git commit you check out, not from an image SHA digest.
+#
+# Pinned upstream commit:
+#   github.com/kyutai-labs/unmute @ 4f1e394b6c2e3bad9fd0ad2d58a8c99e1dfa5b8f
+#   (HEAD of `main` resolved on 2026-06-02 via `git ls-remote`)
+#
+# Operator-facing prerequisite (enforced by ${AGORA_UNMUTE_REPO_DIR:?...}
+# in the build contexts below):
+#
+#   git clone https://github.com/kyutai-labs/unmute.git ~/unmute
+#   git -C ~/unmute checkout 4f1e394b6c2e3bad9fd0ad2d58a8c99e1dfa5b8f
+#   export AGORA_UNMUTE_REPO_DIR=~/unmute
+#
+# To bump: update the SHA above + the docs table in DEPLOYMENT.md,
+# re-checkout the new ref on the operator clone, `docker compose
+# -f docker-compose.unmute.yml build`, then run the smoke script.
+# ---------------------------------------------------------------------
+
+services:
+
+  # ------------------------------------------------------------------
+  # Kyutai STT — moshi-server (WebSocket on container port 8080)
+  # ------------------------------------------------------------------
+  kyutai-stt:
+    build:
+      # Built from upstream services/moshi-server/public.Dockerfile.
+      # The pinned commit lives in the operator clone, not here.
+      context: ${AGORA_UNMUTE_REPO_DIR:?Set AGORA_UNMUTE_REPO_DIR to your kyutai-labs/unmute clone}/services/moshi-server
+      dockerfile: public.Dockerfile
+    image: agora/kyutai-stt:local
+    container_name: agora-unmute-stt
+    environment:
+      # moshi-server downloads model weights from HuggingFace on first
+      # run; the token is required even for public models (rate
+      # limiting). Operator sets this in their shell or .env.
+      HUGGING_FACE_HUB_TOKEN: ${HUGGING_FACE_HUB_TOKEN:?HuggingFace token required for moshi-server model pulls}
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+      - cargo-registry-stt:/root/.cargo/registry
+      - stt-target:/app/target
+      - uv-cache:/root/.cache/uv
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      # moshi-server speaks WebSocket on 8080. There is no documented
+      # HTTP health endpoint upstream; the most reliable readiness
+      # signal without a WebSocket handshake is a TCP probe. This
+      # confirms the port is OPEN, not that model load completed —
+      # readiness is best confirmed end-to-end via the smoke script.
+      test: ["CMD-SHELL", "</dev/tcp/127.0.0.1/8080 && echo ok || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      # Cold model load on the RTX 5080 takes a while; budget
+      # generously so the healthcheck doesn't fail-fast during the
+      # first `up`.
+      start_period: 180s
+    restart: unless-stopped
+    networks:
+      - unmute-net
+
+  # ------------------------------------------------------------------
+  # Kyutai TTS — moshi-server (same image as STT, different role)
+  # ------------------------------------------------------------------
+  kyutai-tts:
+    build:
+      context: ${AGORA_UNMUTE_REPO_DIR:?Set AGORA_UNMUTE_REPO_DIR to your kyutai-labs/unmute clone}/services/moshi-server
+      dockerfile: public.Dockerfile
+    image: agora/kyutai-tts:local
+    container_name: agora-unmute-tts
+    environment:
+      HUGGING_FACE_HUB_TOKEN: ${HUGGING_FACE_HUB_TOKEN:?HuggingFace token required for moshi-server model pulls}
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+      - cargo-registry-tts:/root/.cargo/registry
+      - tts-target:/app/target
+      - uv-cache:/root/.cache/uv
+      # Q2: voice-cloning sample directory. Source is operator-overridable;
+      # default is repo-relative so a fresh clone works without env-var
+      # setup. NOTE: the upstream container mount target is UNVERIFIED
+      # — operator must confirm against the running container before
+      # voice cloning will actually pick up samples. See DEPLOYMENT.md
+      # troubleshooting for how to inspect.
+      - ${AGORA_VOICE_SAMPLES_DIR:-./voice_samples}:/app/voice_samples:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "</dev/tcp/127.0.0.1/8080 && echo ok || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 180s
+    restart: unless-stopped
+    networks:
+      - unmute-net
+
+  # ------------------------------------------------------------------
+  # Unmute backend — orchestrates STT → LLM (shim) → TTS
+  # ------------------------------------------------------------------
+  unmute-backend:
+    build:
+      # Built from the repo root; `hot-reloading` is the only target
+      # upstream's Dockerfile defines as of the pinned commit.
+      context: ${AGORA_UNMUTE_REPO_DIR:?Set AGORA_UNMUTE_REPO_DIR to your kyutai-labs/unmute clone}
+      target: hot-reloading
+    image: agora/unmute-backend:local
+    container_name: agora-unmute-backend
+    environment:
+      KYUTAI_STT_URL: ws://kyutai-stt:8080
+      KYUTAI_TTS_URL: ws://kyutai-tts:8080
+      # The shim runs NATIVE on the host (see Q6 in the 7.5 prompt).
+      # host.docker.internal resolves to the host gateway via the
+      # extra_hosts entry below — required on Linux Docker, see the
+      # "Linux gotcha" section of DEPLOYMENT.md.
+      KYUTAI_LLM_URL: ${AGORA_SHIM_URL:-http://host.docker.internal:8002}
+    ports:
+      # Unmute's backend listens on container port 8000. Upstream's
+      # compose hides this behind traefik (PathPrefix `/api`); we
+      # skip traefik and expose it directly so the audio service in
+      # 7.6a can speak WebSocket to it without an extra hop.
+      - "${AGORA_UNMUTE_BACKEND_PORT:-8000}:8000"
+    extra_hosts:
+      # Linux Docker does NOT provide host.docker.internal by default;
+      # this entry makes it resolvable so the backend can reach the
+      # shim on the host. Removing this line is the single most likely
+      # cause of "LLM unreachable" errors at startup.
+      - "host.docker.internal:host-gateway"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    depends_on:
+      kyutai-stt:
+        condition: service_healthy
+      kyutai-tts:
+        condition: service_healthy
+    healthcheck:
+      # Backend endpoint UNVERIFIED upstream — using a generic TCP
+      # probe on port 8000 (same defensive choice as STT/TTS). If
+      # upstream documents a real `/health` later, swap this for a
+      # curl-based check and bump the comment.
+      test: ["CMD-SHELL", "</dev/tcp/127.0.0.1/8000 && echo ok || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    networks:
+      - unmute-net
+
+networks:
+  unmute-net:
+    driver: bridge
+
+volumes:
+  # Cache volumes shared with upstream's compose conventions so a
+  # repeat build doesn't redownload model weights or rebuild Rust deps.
+  hf-cache:
+  cargo-registry-stt:
+  cargo-registry-tts:
+  stt-target:
+  tts-target:
+  uv-cache:
