@@ -1326,6 +1326,12 @@ class ChatWidget(QWidget):
             logger.error("Transcription failed: %s", e)
             self._add_tool_indicator(f"⚠ Transcription error: {e}")
 
+    # Phase 7.3b: this method is intentionally unreachable from the
+    # streaming loop (the post-hoc parse/speak block was removed; voice
+    # events now route through InertVoiceSink). It is kept in place
+    # because Phase 7.4 (OpenAI-compatible voice shim) and Phase 7.6
+    # (audio service) reinstate audio routing via this method or its
+    # successor. See docs/phase7_voice_redesign.md §11.
     async def _speak_response(self, text: str) -> None:
         """Synthesize and play TTS for an agent response."""
         if not text.strip():

@@ -60,7 +60,7 @@ Replace the post-hoc `parse_voice_summary(full_response)` consumption with an **
 
 **Non-voice path identical.** When the request is non-voice, the runtime yields `str`. The widget's existing rendering must be **behaviorally identical** to today — same incremental rendering, same finalization, same auto-read behavior if the user later clicks the speaker icon (that path still uses the frozen `parse_voice_summary`). Branch on yielded type; do not route non-voice output through the new event consumer.
 
-**Per-request flag wiring.** Locate where the widget constructs the `send_message_streaming` call and where the per-agent voice preference currently lives. Pass `voice_mode=<per-agent preference>` explicitly as the per-call argument. If the existing Phase 5 wiring set voice mode via a constructor flag, re-route it to the per-call parameter and note exactly what changed.
+**Per-request flag wiring.** Locate where the widget constructs the `send_message_streaming` call and where the per-agent voice preference currently lives. Pass `voice_mode=<per-agent preference>` explicitly as the per-call argument. **The GUI must no longer pass `voice_mode=True` to the `AgentRuntime` constructor — it should default to `False` and the preference travels per-call only.** This closes the latent non-streaming footgun documented in §13 of `docs/phase7_voice_redesign.md` (and is the practical reason that §13 flag exists). Note in your report exactly where the constructor argument was removed.
 
 **Qt/asyncio discipline.** Follow the established patterns:
 - Bridge async iteration to Qt via the existing `asyncio.ensure_future` / `QtAsyncio` approach used elsewhere in the widget.
