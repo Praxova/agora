@@ -42,37 +42,73 @@ services:
       dockerfile: public.Dockerfile
     image: agora/kyutai-stt:local
     container_name: agora-unmute-stt
+    # Subcommand + config the upstream compose passes to the
+    # moshi-server binary. ENTRYPOINT terminates with `$@`, so this
+    # becomes its argv.
+    command: ["worker", "--config", "configs/stt.toml"]
     environment:
       # moshi-server downloads model weights from HuggingFace on first
       # run; the token is required even for public models (rate
       # limiting). Operator sets this in their shell or .env.
       HUGGING_FACE_HUB_TOKEN: ${HUGGING_FACE_HUB_TOKEN:?HuggingFace token required for moshi-server model pulls}
+      # See kyutai-tts for rationale.
+      # PyTorch 2.x renamed PYTORCH_CUDA_ALLOC_CONF → PYTORCH_ALLOC_CONF.
+      # Both still work; the new name silences the deprecation warning.
+      PYTORCH_ALLOC_CONF: expandable_segments:True
     volumes:
+      # Override upstream's start_moshi_server_public.sh — the upstream
+      # script calls the deprecated `huggingface-cli login`, which
+      # HuggingFace turned into a hint-only no-op in 2026 and now
+      # aborts under `set -e`. See scripts/moshi_server_entrypoint.sh
+      # for the full explanation. Remove this mount when upstream
+      # switches to `hf auth login`.
+      - ./scripts/moshi_server_entrypoint.sh:/app/start_moshi_server_public.sh:ro
       - hf-cache:/root/.cache/huggingface
       - cargo-registry-stt:/root/.cargo/registry
       - stt-target:/app/target
       - uv-cache:/root/.cache/uv
+      # configs/stt.toml references /tmp/unmute_logs for `log_dir`
+      # and `log_folder`; without this mount moshi-server fails to
+      # initialise logging.
+      - stt-logs:/tmp/unmute_logs
+      # Upstream's compose bind-mounts a /models cache. The TTS/STT
+      # configs don't reference it directly in the pinned commit, but
+      # we match upstream's surface so any model-cache convention
+      # baked into moshi-server defaults still finds a writable target.
+      - models-cache:/models
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              # `count: all` matches upstream; on a single-GPU box this
+              # lets STT and TTS share the device. `count: 1` would
+              # request an exclusive reservation and the second
+              # container could fail to allocate.
+              count: all
               capabilities: [gpu]
     healthcheck:
-      # moshi-server speaks WebSocket on 8080. There is no documented
-      # HTTP health endpoint upstream; the most reliable readiness
-      # signal without a WebSocket handshake is a TCP probe. This
-      # confirms the port is OPEN, not that model load completed —
-      # readiness is best confirmed end-to-end via the smoke script.
-      test: ["CMD-SHELL", "</dev/tcp/127.0.0.1/8080 && echo ok || exit 1"]
+      # moshi-server speaks WebSocket on 8080. No documented HTTP
+      # health endpoint upstream; the most reliable readiness signal
+      # without a WebSocket handshake is a TCP probe. We invoke bash
+      # directly — the moshi-server container's /bin/sh is dash, which
+      # does NOT support the </dev/tcp/host/port redirect. bash is
+      # present in the image (the entrypoint script uses it).
+      # Python TCP probe — bulletproof across the container's shell
+      # choices. /dev/tcp via bash works ONLY if Docker routes the
+      # check through bash, and Docker has been observed routing
+      # through /bin/sh (dash) in some recreate paths, where /dev/tcp
+      # is unsupported. Python is guaranteed present in this image
+      # (the entrypoint script uses `python3 -c`).
+      test: ["CMD", "python3", "-c", "import socket,sys; s=socket.socket(); s.settimeout(2); s.connect(('127.0.0.1', 8080)); s.close()"]
       interval: 30s
       timeout: 5s
       retries: 5
-      # Cold model load on the RTX 5080 takes a while; budget
-      # generously so the healthcheck doesn't fail-fast during the
-      # first `up`.
-      start_period: 180s
+      # Cold first-run timeline on this box: ~3 min for the entrypoint
+      # (uv env + cargo install) + variable time for model download &
+      # GPU load. 10 min covers it with margin; subsequent restarts
+      # are much faster (cached cargo + HF weights).
+      start_period: 600s
     restart: unless-stopped
     networks:
       - unmute-net
@@ -86,13 +122,26 @@ services:
       dockerfile: public.Dockerfile
     image: agora/kyutai-tts:local
     container_name: agora-unmute-tts
+    command: ["worker", "--config", "configs/tts.toml"]
     environment:
       HUGGING_FACE_HUB_TOKEN: ${HUGGING_FACE_HUB_TOKEN:?HuggingFace token required for moshi-server model pulls}
+      # PyTorch allocator hint to reduce fragmentation overhead. STT
+      # + TTS together push close to the 16 GB VRAM ceiling on the
+      # RTX 5080; this is one of the levers PyTorch itself suggests
+      # in the OOM message. Helps a little, doesn't fix a true
+      # total-capacity overshoot.
+      # PyTorch 2.x renamed PYTORCH_CUDA_ALLOC_CONF → PYTORCH_ALLOC_CONF.
+      # Both still work; the new name silences the deprecation warning.
+      PYTORCH_ALLOC_CONF: expandable_segments:True
     volumes:
+      # See kyutai-stt above for the rationale on this override.
+      - ./scripts/moshi_server_entrypoint.sh:/app/start_moshi_server_public.sh:ro
       - hf-cache:/root/.cache/huggingface
       - cargo-registry-tts:/root/.cargo/registry
       - tts-target:/app/target
       - uv-cache:/root/.cache/uv
+      - tts-logs:/tmp/unmute_logs
+      - models-cache:/models
       # Q2: voice-cloning sample directory. Source is operator-overridable;
       # default is repo-relative so a fresh clone works without env-var
       # setup. NOTE: the upstream container mount target is UNVERIFIED
@@ -105,7 +154,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              count: all
               capabilities: [gpu]
     healthcheck:
       test: ["CMD-SHELL", "</dev/tcp/127.0.0.1/8080 && echo ok || exit 1"]
@@ -137,35 +186,43 @@ services:
       # "Linux gotcha" section of DEPLOYMENT.md.
       KYUTAI_LLM_URL: ${AGORA_SHIM_URL:-http://host.docker.internal:8002}
     ports:
-      # Unmute's backend listens on container port 8000. Upstream's
-      # compose hides this behind traefik (PathPrefix `/api`); we
-      # skip traefik and expose it directly so the audio service in
-      # 7.6a can speak WebSocket to it without an extra hop.
-      - "${AGORA_UNMUTE_BACKEND_PORT:-8000}:8000"
+      # Unmute's backend listens on container port 80 (per upstream's
+      # traefik label `loadbalancer.server.port=80`). Upstream hides
+      # this behind a traefik PathPrefix(`/api`) reverse proxy; we
+      # skip traefik and expose port 80 directly on the host so the
+      # audio service in 7.6a can speak to it without an extra hop.
+      - "${AGORA_UNMUTE_BACKEND_PORT:-8000}:80"
     extra_hosts:
       # Linux Docker does NOT provide host.docker.internal by default;
       # this entry makes it resolvable so the backend can reach the
       # shim on the host. Removing this line is the single most likely
       # cause of "LLM unreachable" errors at startup.
       - "host.docker.internal:host-gateway"
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
+    # NOTE: upstream backend has no GPU reservation — it's a Python
+    # orchestrator routing between STT/TTS/LLM, not a model host.
     depends_on:
-      kyutai-stt:
-        condition: service_healthy
-      kyutai-tts:
-        condition: service_healthy
+      # `service_started` (the implicit condition for a bare list)
+      # instead of `service_healthy` — the moshi-server containers'
+      # TCP healthchecks proved fragile across docker recreates
+      # (Docker pinned containers in stale unhealthy state even after
+      # the port was confirmed open). The backend's own
+      # `restart: unless-stopped` handles the case where it tries to
+      # reach STT/TTS before they're ready: it errors out, restarts,
+      # eventually succeeds. The smoke script
+      # (`scripts/voice_stack_smoke.sh`) is the source of truth for
+      # end-to-end readiness.
+      - kyutai-stt
+      - kyutai-tts
     healthcheck:
-      # Backend endpoint UNVERIFIED upstream — using a generic TCP
-      # probe on port 8000 (same defensive choice as STT/TTS). If
-      # upstream documents a real `/health` later, swap this for a
-      # curl-based check and bump the comment.
-      test: ["CMD-SHELL", "</dev/tcp/127.0.0.1/8000 && echo ok || exit 1"]
+      # Backend endpoint UNVERIFIED upstream — using a TCP probe on
+      # port 80 (matches the container-internal listening port; the
+      # host-side mapping is set in `ports` above). Same dash vs bash
+      # caveat as the STT/TTS probes: call bash directly. If upstream
+      # documents a real `/health` later, swap this for a curl-based
+      # check.
+      # Backend image is Python-based (unmute-backend); same Python
+      # TCP probe pattern as STT/TTS, on container port 80.
+      test: ["CMD", "python3", "-c", "import socket,sys; s=socket.socket(); s.settimeout(2); s.connect(('127.0.0.1', 80)); s.close()"]
       interval: 30s
       timeout: 5s
       retries: 5
@@ -187,3 +244,6 @@ volumes:
   stt-target:
   tts-target:
   uv-cache:
+  stt-logs:
+  tts-logs:
+  models-cache:

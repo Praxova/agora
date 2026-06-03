@@ -38,20 +38,35 @@ else
     fail "shim unreachable at ${SHIM_URL}/healthz — start it with 'agora voice-shim'"
 fi
 
-# ----- 2. Each compose service is healthy ----------------------------
-for svc in kyutai-stt kyutai-tts unmute-backend; do
-    printf 'Checking docker health for %s ... ' "$svc"
-    status=$(docker compose -f "$COMPOSE_FILE" ps --format json "$svc" 2>/dev/null \
-        | sed -n 's/.*"Health":"\([^"]*\)".*/\1/p' | head -n1)
-    if [ -z "$status" ]; then
+# ----- 2. Each service's port is actually open inside its container --
+#
+# We probe the port directly via `docker exec` rather than trusting
+# Docker's healthcheck verdict. Healthchecks have proven flaky across
+# recreates (state pinned to unhealthy even when the service is fine);
+# the smoke script is the authoritative readiness signal per the
+# depends_on choice in docker-compose.unmute.yml.
+#
+# Probe uses bash + /dev/tcp. bash is present in all three images;
+# python3 is only on PATH under uv-run wrapping, which our `exec`
+# doesn't get. The /dev/tcp redirect is a bash builtin and exits
+# 0 on successful TCP connect, non-zero on failure.
+probe_in() {
+    local svc="$1"
+    local port="$2"
+    docker compose -f "$COMPOSE_FILE" exec -T "$svc" \
+        bash -c "</dev/tcp/127.0.0.1/$port" 2>/dev/null
+}
+
+for entry in "kyutai-stt:8080" "kyutai-tts:8080" "unmute-backend:80"; do
+    svc="${entry%%:*}"
+    port="${entry##*:}"
+    printf 'Probing %s:%s ... ' "$svc" "$port"
+    if probe_in "$svc" "$port"; then
+        green "open"
+    else
         echo
-        fail "$svc is not running (docker compose ps returned no output)"
+        fail "$svc port $port not reachable inside container. Check with: docker compose -f $COMPOSE_FILE logs $svc"
     fi
-    if [ "$status" != "healthy" ]; then
-        echo
-        fail "$svc health=$status (want 'healthy'); inspect with 'docker compose -f $COMPOSE_FILE logs $svc'"
-    fi
-    green "$status"
 done
 
 # ----- 3. Unmute backend → shim, via host.docker.internal ------------

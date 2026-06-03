@@ -697,8 +697,16 @@ git -C ~/unmute checkout 4f1e394b6c2e3bad9fd0ad2d58a8c99e1dfa5b8f
 export AGORA_UNMUTE_REPO_DIR=~/unmute
 export HUGGING_FACE_HUB_TOKEN=hf_...   # from your HF account
 
-# 3. Voice shim — native on the host (separate terminal or tmux pane)
-agora voice-shim
+# 3. Voice shim — native on the host (separate terminal or tmux pane).
+#    Bind to 0.0.0.0 so the Unmute container can reach it via
+#    host.docker.internal:host-gateway. Non-loopback bind requires
+#    AGORA_VOICE_SHIM_API_KEY to be set (loopback-safety check); any
+#    string works for single-workstation dev. See §13 cleanup flag in
+#    docs/phase7_voice_redesign.md re: how this key currently does NOT
+#    flow through to Unmute's LLM client (smoke passes; real voice
+#    round-trips will 401 until 7.7 wires it).
+export AGORA_VOICE_SHIM_API_KEY=dev-only-not-real-secret
+agora voice-shim --host 0.0.0.0
 
 # 4. Unmute stack — first run builds the images (~10–20 min)
 docker compose -f docker-compose.unmute.yml up -d
@@ -707,9 +715,11 @@ docker compose -f docker-compose.unmute.yml up -d
 ./scripts/voice_stack_smoke.sh
 ```
 
-The smoke script checks the shim's `/healthz`, each container's docker
-healthcheck, the host-to-container backend port, and (crucially) that
-the backend container can reach the shim via `host.docker.internal`.
+The smoke script checks the shim's `/healthz`, probes each container's
+service port directly (bypassing Docker healthchecks, which have
+proven unreliable across recreates — see the troubleshooting section),
+the host-to-container backend port, and (crucially) that the backend
+container can reach the shim via `host.docker.internal`.
 
 ### The Linux `host.docker.internal` gotcha
 
