@@ -47,14 +47,14 @@ from agora.ui.widgets.agent_wizard import AddAgentWizard, DeleteAgentDialog
 from agora.ui.widgets.approval_panel import ApprovalPanel
 from agora.ui.widgets.broadcast_composer import BroadcastComposer
 from agora.ui.widgets.bus_viewer import BusViewer
+from agora.ui.widgets.chat_widget import ChatWidget
 from agora.ui.widgets.digest_preview import DigestPreviewPanel
 from agora.ui.widgets.escalation_panel import EscalationPanel
-from agora.ui.widgets.triage_review_panel import TriageReviewPanel
-from agora.ui.widgets.chat_widget import ChatWidget
+from agora.ui.widgets.hybrid_panel import HybridPanel
 from agora.ui.widgets.mcp_dashboard import MCPDashboard
 from agora.ui.widgets.mcp_registry_panel import MCPRegistryPanel
 from agora.ui.widgets.pm_dashboard_widget import PMDashboardWidget
-from agora.ui.widgets.hybrid_panel import HybridPanel
+from agora.ui.widgets.triage_review_panel import TriageReviewPanel
 from agora.ui.widgets.usage_panel import UsagePanel, UsageStatusWidget
 from agora.ui.widgets.workspace_panel import WorkspacePanel
 
@@ -270,6 +270,26 @@ class MainWindow(QMainWindow):
         )
         self._supervision_action.toggled.connect(self._on_supervision_toggled)
         toolbar.addAction(self._supervision_action)
+
+        # Phase 7.6b-1: global "show voice tags" preference.
+        # Off by default. When on, voice ack/progress/summary text is
+        # rendered into the chat bubble in a muted-italic style; when
+        # off, voice content is dropped at the sink boundary (Phase
+        # 7.3b behaviour). Per-agent toggling would conflate the
+        # preference with agent identity (locked Q6).
+        from agora.ui.voice_prefs import (
+            get_show_voice_tags,
+            set_show_voice_tags,
+        )
+        self._voice_tags_action = QAction("💬 Voice tags", self)
+        self._voice_tags_action.setCheckable(True)
+        self._voice_tags_action.setChecked(get_show_voice_tags())
+        self._voice_tags_action.setToolTip(
+            "Show voice ack/progress/summary text in chat bubbles "
+            "(muted italic). Global setting; off by default."
+        )
+        self._voice_tags_action.toggled.connect(set_show_voice_tags)
+        toolbar.addAction(self._voice_tags_action)
 
         toolbar.addSeparator()
 
@@ -573,7 +593,7 @@ class MainWindow(QMainWindow):
             # Tooltip with provider info
             provider_cfg = config.get_provider_config()
             runtime_note = (
-                "\nRuntime: hybrid (local tool execution)" 
+                "\nRuntime: hybrid (local tool execution)"
                 if config.runtime_type == "hybrid" else ""
             )
             item.setToolTip(

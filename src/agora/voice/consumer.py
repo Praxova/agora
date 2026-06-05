@@ -110,3 +110,74 @@ class InertVoiceSink:
             logger.debug("voice lifecycle event: %s", et)
 
         return None
+
+
+# ---------------------------------------------------------------------------
+# Phase 7.6b-1 — RenderedVoiceSink
+# ---------------------------------------------------------------------------
+
+
+# Inline markers wrapping voice-channel text in the bubble. The chat
+# widget renders bubble contents as plain text; using markdown-style
+# asterisks gives a visual cue ("muted italic") without needing rich
+# text rendering. If/when the bubble grows real rich-text support, swap
+# these for HTML spans — the marker is contained here so the chat
+# widget itself doesn't need to change.
+_VOICE_OPEN_MARKER = "*"
+_VOICE_CLOSE_MARKER = "*"
+
+
+class RenderedVoiceSink(InertVoiceSink):
+    """Voice-channel text is rendered into the bubble (in addition to
+    the inert sink's logging + accumulation).
+
+    Used by the chat widget when the global "show voice tags" GUI
+    preference is on (Q6 from the 7.6 design discussion). When off,
+    the widget uses :class:`InertVoiceSink` directly — voice content
+    is dropped at the bubble boundary as in 7.3b.
+
+    Returns bubble-append fragments for:
+
+      - ``display_text`` events (identical to :class:`InertVoiceSink`)
+      - ``ack_text`` / ``progress_text`` / ``summary_text`` events,
+        wrapped in :data:`_VOICE_OPEN_MARKER` / :data:`_VOICE_CLOSE_MARKER`
+        on the channel's open / close lifecycle events so the wrapped
+        text forms a single visually-distinct span per channel.
+
+    The wrap is opened on ``*_open`` and closed on ``*_close`` so the
+    bubble sees ``*ack text...*`` even when ack content arrives across
+    multiple ``ack_text`` events.
+    """
+
+    def consume(self, event: VoiceStreamEvent) -> str | None:
+        et = event.type
+
+        # Display content passes through.
+        if et == "display_text":
+            self.display_text += event.content
+            return event.content
+
+        # Channel open / close → emit the wrapping markers + newline so
+        # voice content reads as a separate visual line in the bubble.
+        if et in ("ack_open", "progress_open", "summary_open"):
+            logger.debug("voice lifecycle event: %s", et)
+            return "\n" + _VOICE_OPEN_MARKER
+
+        if et in ("ack_close", "progress_close", "summary_close"):
+            logger.debug("voice lifecycle event: %s", et)
+            return _VOICE_CLOSE_MARKER + "\n"
+
+        # Channel text events: forward to the bubble AND accumulate
+        # in the inert accumulators (same fields as the parent class).
+        if et == "ack_text":
+            self.ack_text += event.content
+            return event.content
+        if et == "progress_text":
+            self.progress_text += event.content
+            return event.content
+        if et == "summary_text":
+            self.summary_text += event.content
+            return event.content
+
+        logger.debug("voice lifecycle event: %s", et)
+        return None

@@ -314,10 +314,18 @@ class ChatWidget(QWidget):
         self._player = None         # AudioPlayer — created lazily
         self._tts_client = None     # TTSClient — created lazily
         self._stt_client = None     # STTClient — created lazily
-        self._tts_enabled = False   # Auto-read responses aloud
         self._voice_available = True  # Set False if services unavailable
 
+        # Phase 7.6b-1: three-state mic mode (OFF / PTT / OPEN_MIC).
+        # Persisted per agent via voice_prefs. Loaded here; saved on
+        # every state change. The previous binary _tts_enabled flag
+        # collapses into ``self._voice_mode != VoiceMode.OFF``.
+        from agora.ui.voice_prefs import VoiceMode, get_voice_mode
+        self._voice_mode: VoiceMode = get_voice_mode(agent_id)
+
         self._build_ui()
+        # Sync UI to the loaded mode (button label, PTT button visibility).
+        self._apply_voice_mode_to_ui()
 
     # -----------------------------------------------------------------
     # UI construction
@@ -393,14 +401,17 @@ class ChatWidget(QWidget):
         self._compact_btn.clicked.connect(self._on_compact_clicked)
         header_layout.addWidget(self._compact_btn)
 
-        # TTS auto-read toggle
-        self._tts_btn = QPushButton("🔇 TTS")
-        self._tts_btn.setFixedHeight(28)
-        self._tts_btn.setFont(QFont("Sans", 9))
-        self._tts_btn.setCheckable(True)
-        self._tts_btn.setToolTip("Read agent responses aloud")
-        self._tts_btn.toggled.connect(self._on_tts_toggled)
-        header_layout.addWidget(self._tts_btn)
+        # Phase 7.6b-1: three-state mic-mode toggle. Cycles
+        # OFF → PTT → OPEN_MIC → OFF on click. Replaces the prior
+        # binary TTS toggle (which doubled as voice_mode control);
+        # the per-call voice_mode flag is now derived from this state.
+        self._voice_mode_btn = QPushButton()
+        self._voice_mode_btn.setFixedHeight(28)
+        self._voice_mode_btn.setFont(QFont("Sans", 9))
+        # NOT checkable — three states don't map to a binary checked
+        # property cleanly; click handler advances the enum directly.
+        self._voice_mode_btn.clicked.connect(self._on_voice_mode_clicked)
+        header_layout.addWidget(self._voice_mode_btn)
 
         # Workspace panel toggle (per-agent)
         self._workspace_btn = QPushButton("📂 Workspace")
@@ -918,8 +929,9 @@ class ChatWidget(QWidget):
         # The constructor-level flag stays False so daemon-driven
         # wake-ups on the same runtime never inherit voice behaviour
         # (Phase 6 daemon-compat — see runtime.py docstring + design
-        # §12 Q3). The per-agent UX preference lives on
-        # self._tts_enabled and is read at each send.
+        # §12 Q3). Phase 7.6b-1: the per-agent UX preference lives
+        # on self._voice_mode (VoiceMode enum) and is read at each
+        # send via ``self._voice_mode != VoiceMode.OFF``.
 
         # Wire up tool-call callback so we show tool activity inline
         self._runtime.on_tool_call = self._on_tool_call
@@ -1130,18 +1142,30 @@ class ChatWidget(QWidget):
             # Phase 7.3b: per-request voice_mode. The runtime's
             # @overload contract narrows the yield type — non-voice
             # yields str (the byte-identical pre-Phase-7 path); voice
-            # yields VoiceStreamEvent and we route through
-            # InertVoiceSink. Branch once up front rather than per
-            # chunk inside the loop (the prompt's "prefer early
-            # branch" guidance also applies on the consumer side).
-            voice_mode = self._tts_enabled
+            # yields VoiceStreamEvent and we route through a sink.
+            # Branch once up front rather than per chunk inside the
+            # loop.
+            #
+            # Phase 7.6b-1: voice_mode is derived from the per-agent
+            # mic-mode state (OFF → False; PTT or OPEN_MIC → True).
+            # The sink choice is driven by the global "show voice
+            # tags" preference: InertVoiceSink (default) drops voice
+            # text at the bubble boundary; RenderedVoiceSink (when
+            # the pref is on) renders voice text into the bubble in
+            # a muted-italic style.
+            from agora.ui.voice_prefs import VoiceMode, get_show_voice_tags
+            voice_mode = self._voice_mode != VoiceMode.OFF
             stream = self._runtime.send_message_streaming(
                 text, attachments=attachments, voice_mode=voice_mode,
             )
 
             if voice_mode:
-                from agora.voice.consumer import InertVoiceSink
-                sink = InertVoiceSink()
+                if get_show_voice_tags():
+                    from agora.voice.consumer import RenderedVoiceSink
+                    sink = RenderedVoiceSink()
+                else:
+                    from agora.voice.consumer import InertVoiceSink
+                    sink = InertVoiceSink()
                 async for event in stream:
                     if first_token:
                         self._remove_thinking_indicator()
@@ -1182,9 +1206,9 @@ class ChatWidget(QWidget):
 
             # Phase 7.3b: the post-hoc parse_voice_summary +
             # _speak_response block is removed. In voice mode the
-            # InertVoiceSink above already routed the events at
-            # streaming time. In non-voice mode the post-hoc block
-            # was already gated on self._tts_enabled and never ran.
+            # sink above already routed the events at streaming time.
+            # In non-voice mode the post-hoc block was already gated
+            # on the (now-retired) self._tts_enabled and never ran.
             # Audio routing (Kokoro / Unmute) returns in Phase 7.4 /
             # 7.6 via the sink seam, not via this post-hoc parse.
 
@@ -1207,27 +1231,73 @@ class ChatWidget(QWidget):
     # Voice: push-to-talk and TTS
     # -----------------------------------------------------------------
 
-    def _on_tts_toggled(self, checked: bool) -> None:
-        """Toggle auto-TTS for agent responses.
+    def _on_voice_mode_clicked(self) -> None:
+        """Advance the mic-mode through ``OFF → PTT → OPEN_MIC → OFF``.
 
-        Phase 7.3b: this updates only the per-agent UX preference
-        (``self._tts_enabled``). The preference is passed to the
-        runtime per-call via the ``voice_mode`` argument on
-        ``send_message_streaming``; it is NOT set on the runtime
-        instance (Phase 6 daemon-compat).
+        Phase 7.6b-1: replaces the prior binary TTS toggle. The new
+        mode is persisted per-agent immediately; the streaming-request
+        wiring reads it on the next send. PTT preserves the Phase 5
+        push-to-talk path verbatim; OPEN_MIC records the preference
+        and flips ``voice_mode=True`` on the runtime call but does
+        NOT yet talk to the audio service — that lands in 7.6b-2.
         """
-        self._tts_enabled = checked
-        self._tts_btn.setText("🔊 TTS" if checked else "🔇 TTS")
-        if checked:
-            self._tts_btn.setStyleSheet(
-                "background-color: #2563eb; color: white; border-radius: 4px;"
+        from agora.ui.voice_prefs import VoiceMode, set_voice_mode
+        self._voice_mode = self._voice_mode.next()
+        set_voice_mode(self._agent_id, self._voice_mode)
+        self._apply_voice_mode_to_ui()
+        # Stop any in-flight Kokoro playback when leaving voice modes.
+        if self._voice_mode == VoiceMode.OFF and self._player:
+            self._player.stop()
+        logger.info(
+            "Voice mode for %s → %s",
+            self._agent_id, self._voice_mode.value,
+        )
+
+    def _apply_voice_mode_to_ui(self) -> None:
+        """Sync the toggle button + PTT-button visibility to the
+        current ``self._voice_mode``. Called once on init after the UI
+        is built, and from :meth:`_on_voice_mode_clicked` on every
+        state change."""
+        from agora.ui.voice_prefs import VoiceMode
+        mode = self._voice_mode
+
+        if mode == VoiceMode.OFF:
+            self._voice_mode_btn.setText("🔇 Voice")
+            self._voice_mode_btn.setToolTip(
+                "Voice mode: off (click to switch to push-to-talk)"
             )
-        else:
-            self._tts_btn.setStyleSheet("")
-            # Stop any current playback
-            if self._player:
-                self._player.stop()
-        logger.info("TTS %s for %s", "enabled" if checked else "disabled", self._agent_id)
+            self._voice_mode_btn.setStyleSheet("")
+            if hasattr(self, "_mic_btn"):
+                self._mic_btn.setVisible(False)
+                self._mic_btn.setEnabled(False)
+        elif mode == VoiceMode.PTT:
+            self._voice_mode_btn.setText("🎙 PTT")
+            self._voice_mode_btn.setToolTip(
+                "Voice mode: push-to-talk (Phase 5 fallback). "
+                "Hold the mic button or Ctrl+Space to dictate."
+            )
+            self._voice_mode_btn.setStyleSheet(
+                "background-color: #2563eb; color: white; "
+                "border-radius: 4px;"
+            )
+            if hasattr(self, "_mic_btn"):
+                self._mic_btn.setVisible(True)
+                self._mic_btn.setEnabled(True)
+        else:  # VoiceMode.OPEN_MIC
+            self._voice_mode_btn.setText("🎤 Open-mic")
+            self._voice_mode_btn.setToolTip(
+                "Voice mode: open-mic (Phase 7 — preference recorded; "
+                "live audio routing arrives in 7.6b-2)."
+            )
+            self._voice_mode_btn.setStyleSheet(
+                "background-color: #10b981; color: white; "
+                "border-radius: 4px;"
+            )
+            # PTT action button is hidden in open-mic mode — the
+            # audio service will own mic capture once 7.6b-2 wires it.
+            if hasattr(self, "_mic_btn"):
+                self._mic_btn.setVisible(False)
+                self._mic_btn.setEnabled(False)
 
     def set_workspace_checked(self, checked: bool) -> None:
         """Set workspace button state without emitting the signal."""
@@ -1236,7 +1306,15 @@ class ChatWidget(QWidget):
         self._workspace_btn.blockSignals(False)
 
     def _on_mic_pressed(self) -> None:
-        """Start recording when mic button is pressed (push-to-talk)."""
+        """Start recording when mic button is pressed (push-to-talk).
+
+        Phase 7.6b-1: a no-op outside of PTT mode (the button is also
+        hidden via :meth:`_apply_voice_mode_to_ui`, but the guard
+        defends against keyboard or accessibility paths).
+        """
+        from agora.ui.voice_prefs import VoiceMode
+        if self._voice_mode != VoiceMode.PTT:
+            return
         if self._is_streaming:
             return
         self._start_recording()
@@ -1248,10 +1326,18 @@ class ChatWidget(QWidget):
         self._stop_recording_and_transcribe()
 
     def _on_voice_shortcut(self) -> None:
-        """Ctrl+Space toggle: start recording or stop and transcribe."""
+        """Ctrl+Space toggle: start recording or stop and transcribe.
+
+        Phase 7.6b-1: respects the mic-mode — only active in PTT.
+        Open-mic mode's keyboard shortcut, if any, lands in 7.6b-2.
+        """
+        from agora.ui.voice_prefs import VoiceMode
         if self._recorder and self._recorder.is_recording:
             self._stop_recording_and_transcribe()
-        elif not self._is_streaming:
+            return
+        if self._voice_mode != VoiceMode.PTT:
+            return
+        if not self._is_streaming:
             self._start_recording()
 
     def _start_recording(self) -> None:
