@@ -796,7 +796,7 @@ The work decomposes into seven sub-phases. Each is sized for a single Claude Cod
 
 **Estimated effort:** 1–2 sessions. Most complexity is in subprocess lifecycle and Qt event-loop coordination with the local WebSocket client.
 
-**Parallelization note:** 7.6a and 7.6b can run in parallel once the local WebSocket protocol is specified. A short protocol design step at the start of 7.6 should be done jointly.
+**Parallelization note:** 7.6a and 7.6b can run in parallel once the local WebSocket protocol is specified. A short protocol design step at the start of 7.6 should be done jointly. **→ Specified in [`docs/phase7_voice_audio_protocol.md`](phase7_voice_audio_protocol.md) (2026-06-03 kickoff). Both sub-phases bind to that doc; changes to the protocol require updating both sides.**
 
 ### 7.7 — End-to-End Testing and Tuning
 
