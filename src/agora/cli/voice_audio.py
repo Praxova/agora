@@ -60,9 +60,11 @@ def _parse_device(value: str | None) -> int | str | None:
 )
 @click.option(
     "--unmute-url",
-    default="ws://localhost:8000/ws",
+    default="ws://localhost:8000/v1/realtime",
     show_default=True,
-    help="WebSocket URL of the Unmute backend.",
+    help="WebSocket URL of the Unmute backend (path `/v1/realtime` per "
+    "the upstream pinned commit; `realtime` subprotocol added at "
+    "handshake).",
 )
 @click.option(
     "--input-device",

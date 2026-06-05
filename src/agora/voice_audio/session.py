@@ -82,9 +82,19 @@ class Session:
 
     def current_status(self) -> StatusEvent:
         """The status to emit immediately when a new client connects
-        (protocol §6 lifecycle requirement)."""
+        (protocol §6 lifecycle requirement).
+
+        Delegates the ``connection`` field to the live UnmuteClient
+        when one exists, so a fresh GUI mid-reconnect sees
+        ``reconnecting`` rather than a stale ``connected``.
+        """
+        connection = self._connection
+        if self._unmute is not None:
+            # Cast: connection_state is one of the four protocol
+            # ConnectionState literals by construction.
+            connection = self._unmute.connection_state  # type: ignore[assignment]
         return StatusEvent(
-            connection=self._connection,
+            connection=connection,
             agent_id=self._agent_id or None,
             voice_id=self._voice_id or None,
         )
@@ -182,12 +192,11 @@ class Session:
                 ))
                 return
             self._voice_id = voice_id
-            # 7.6a-1: record the new voice + forward a placeholder
-            # control message. The actual upstream voice-change payload
-            # shape is documented during 7.6a-2.
-            await self._unmute.send_command(
-                {"type": "set_voice", "voice_id": voice_id}
-            )
+            # 7.6a-2: dispatch through the client's set_voice helper,
+            # which sends a real upstream session.update event and
+            # updates the client's local voice_id so a subsequent
+            # reconnect replays the right voice.
+            await self._unmute.set_voice(voice_id)
             await self.emit_event(StatusEvent(
                 connection=self._connection,
                 agent_id=self._agent_id,

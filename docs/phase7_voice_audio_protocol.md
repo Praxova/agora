@@ -53,7 +53,7 @@ The voice_id is whatever string Unmute's TTS expects (a path under `kyutai/tts-v
 | `status` | `connection` (`"disconnected"` / `"connecting"` / `"connected"` / `"reconnecting"`), `agent_id` (str, present when a session is active), `voice_id` (str, same), `attempt` (int, present on `reconnecting`) | Emitted on every state transition. Also emitted immediately after a new client connects, to bring the GUI up to speed. |
 | `mic_level` | `level` (float, 0.0–1.0, RMS-normalised) | ~30 Hz when a session is active; not emitted when no session. Used to drive the VU meter. |
 | `speaking` | `value` (bool) | Edge-triggered: emitted when the agent's TTS audio starts and again when it stops. Used to drive the "agent is speaking" visual indicator. |
-| `transcript` | `text` (str), `final` (bool) | Emitted as Unmute's STT produces text. `final=false` is a partial transcript (may be revised). `final=true` is the committed user turn (what was sent to the shim). The GUI may render either. |
+| `transcript` | `text` (str), `final` (bool) | Emitted as Unmute's STT produces user-speech text. When `final=false`, `text` is a single **delta chunk** that the GUI accumulates (one upstream `conversation.item.input_audio_transcription.delta` → one event). When `final=true`, `text` is the **complete accumulated transcript** of the just-finished user turn, emitted on upstream `input_audio_buffer.speech_stopped`. Upstream does not have a single "transcription complete" event — the audio service synthesises `final=true` from speech-stopped + its own accumulator. |
 | `error` | `code` (str, see §7), `message` (str, human-readable), `details` (object, optional) | On any service-side error. Does not close the WebSocket — the connection remains usable. The GUI surfaces errors to the user as it sees fit. |
 | `pong` | — | In response to a `ping` command. |
 
@@ -153,8 +153,22 @@ The following are NOT in this protocol and belong elsewhere:
 ## 12. Open items for 7.6 closure
 
 - The `voice_id` source of truth (per-agent GUI preference until §13's YAML hygiene flag closes pre-7.7). Documented in §4; not blocking 7.6 implementation.
-- Confirm Unmute's transcript event shape during 7.6a integration — the `transcript` event's `text` / `final` fields are based on the OpenAI Realtime protocol convention and need to verify against the pinned Unmute commit's actual payload before 7.6a-2 ships.
+- ~~Confirm Unmute's transcript event shape during 7.6a integration.~~ **Closed 2026-06-05 in 7.6a-2.** Upstream emits `conversation.item.input_audio_transcription.delta` with `{delta: str, start_time: float}` and has **no** `transcription.completed` event. The audio service accumulates deltas internally and synthesises `transcript(final=true)` on `input_audio_buffer.speech_stopped`. §5 transcript description updated accordingly.
+
+## 13. Upstream Unmute connection mechanics (verified against pinned commit)
+
+These details affect 7.6a-2's `UnmuteClient` implementation and any future Unmute version bump. Verified against `kyutai-labs/unmute @ 4f1e394` on 2026-06-05.
+
+- **WebSocket URL path:** `/v1/realtime` (not `/ws` as the design doc initially assumed). Default Unmute URL is therefore `ws://localhost:8000/v1/realtime`.
+- **Required subprotocol:** `realtime`. The client must include `subprotocols=["realtime"]` on the WebSocket handshake.
+- **First message after connect:** the client sends a `session.update` JSON event carrying `{voice, instructions, allow_recording}`. Audio data is rejected by the server until session.update has been processed.
+- **Outbound audio frames:** base64-encoded **PCM int16** (not Opus, despite the field comment in upstream's `openai_realtime_api_events.py` saying "Opus"). The reference encoding lives in `unmute/scripts/example_websocket_client.py:base64_encode_audio` which uses `fastrtc.audio_to_int16` then `base64.b64encode`. Sent inside `{"type":"input_audio_buffer.append","audio":"<base64>"}` JSON events.
+- **Inbound audio frames:** base64-encoded **Opus** (from `response.audio.delta.delta`). Decoding is the audio service's job; 7.6a-2 wires the decode → output queue path.
+- **Speaking edges sourced from:** `response.audio.delta` arrival (rising edge after debounce) and `response.audio.done` (immediate falling edge). The 200 ms debounce is applied to deltas to absorb burst-style chunking; `.done` bypasses the debounce.
+- **Inbound `error` event shape:** `{type:"error", event_id, error: {type:str, code:str?, message:str, param:str?, details:object?}}`. The audio service maps these into our protocol's `ErrorEvent` with code `internal_error` plus the upstream `error.message` (or with a recognised mapping when one exists).
+
+If a future Unmute version changes any of the above, the 7.6a `unmute_client.py` is the single file that needs an update — the GUI-facing local protocol (§§3–7) is insulated from these mechanics.
 
 ---
 
-*Spec drafted by the Agora Engineering Manager session, 2026-06-03, as the joint kickoff for sub-phases 7.6a and 7.6b.*
+*Spec drafted by the Agora Engineering Manager session, 2026-06-03; §5 transcript shape + §12 closure + §13 upstream mechanics added by Code session, 2026-06-05.*

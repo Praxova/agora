@@ -20,11 +20,13 @@ Mocks: sounddevice at module import; Unmute via an in-process
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -42,6 +44,7 @@ from agora.voice_audio.auth import (
 )
 from agora.voice_audio.protocol import (
     ErrorEvent,
+    Event,
     HelloAckEvent,
     HelloCommand,
     MicLevelEvent,
@@ -333,7 +336,10 @@ class _StubUnmuteClient:
     """Drop-in replacement for UnmuteClient that doesn't open sockets.
 
     The session imports UnmuteClient by name; tests monkey-patch the
-    class in the session's module namespace.
+    class in the session's module namespace. Mirrors the public API
+    of the real 7.6a-2 client: ``connect``/``close``/``send_audio``/
+    ``send_command``/``set_voice`` and the ``connection_state``
+    property the session reads for its initial-status snapshot.
     """
 
     instances: list[_StubUnmuteClient] = []
@@ -344,16 +350,24 @@ class _StubUnmuteClient:
         self.connect_result = True
         self.connect_calls: list[tuple[str, str]] = []
         self.send_command_calls: list[dict] = []
+        self.set_voice_calls: list[str] = []
         self.closed = False
+        self._connection_state = "disconnected"
         _StubUnmuteClient.instances.append(self)
+
+    @property
+    def connection_state(self) -> str:
+        return self._connection_state
 
     async def connect(self, agent_id, voice_id):
         self.connect_calls.append((agent_id, voice_id))
         if self.connect_result:
+            self._connection_state = "connected"
             await self.emit_event(StatusEvent(
                 connection="connected", agent_id=agent_id, voice_id=voice_id,
             ))
         else:
+            self._connection_state = "disconnected"
             await self.emit_event(StatusEvent(
                 connection="disconnected", agent_id=agent_id, voice_id=voice_id,
             ))
@@ -364,11 +378,15 @@ class _StubUnmuteClient:
 
     async def close(self):
         self.closed = True
+        self._connection_state = "disconnected"
 
     async def send_audio(self, pcm: bytes): pass
 
     async def send_command(self, payload: dict):
         self.send_command_calls.append(payload)
+
+    async def set_voice(self, voice_id: str):
+        self.set_voice_calls.append(voice_id)
 
 
 @pytest.fixture
@@ -468,10 +486,8 @@ class TestSession:
         await sess.handle_start("agent-a", "voice-x")
         events.clear()
         await sess.handle_set_voice("voice-y")
-        # Stub records the forwarded control message.
-        assert _StubUnmuteClient.instances[0].send_command_calls == [
-            {"type": "set_voice", "voice_id": "voice-y"}
-        ]
+        # Session delegates to client.set_voice().
+        assert _StubUnmuteClient.instances[0].set_voice_calls == ["voice-y"]
         # Status re-emitted with the new voice.
         statuses = [e for e in events if isinstance(e, StatusEvent)]
         assert statuses and statuses[-1].voice_id == "voice-y"
@@ -702,3 +718,462 @@ class TestControlServer:
                 assert _StubUnmuteClient.instances[0].connect_calls == [
                     ("agent-a", "voice-x"),
                 ]
+
+
+# ===========================================================================
+# UnmuteClient — reconnect supervisor + transcript + speaking edges
+# (7.6a-2 hardening)
+# ===========================================================================
+
+
+class _FakeWebSocket:
+    """Minimal ClientConnection stand-in for tests.
+
+    Records sent frames, lets the test feed inbound frames via
+    ``push_inbound``, and supports ``close`` + the async-iterator
+    protocol so the recv loop can run against it.
+    """
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+        self._inbound: asyncio.Queue[str | type | BaseException] = asyncio.Queue()
+        self.closed: bool = False
+
+    async def send(self, frame: str | bytes) -> None:
+        if isinstance(frame, bytes):
+            frame = frame.decode("utf-8", "replace")
+        self.sent.append(frame)
+
+    async def close(self) -> None:
+        self.closed = True
+        # Cause any in-flight `__anext__` to raise ConnectionClosed.
+        await self._inbound.put(websockets.exceptions.ConnectionClosedOK(None, None))
+
+    async def push_inbound(self, frame: str) -> None:
+        await self._inbound.put(frame)
+
+    async def signal_disconnect(self) -> None:
+        await self._inbound.put(
+            websockets.exceptions.ConnectionClosedError(None, None),
+        )
+
+    def __aiter__(self) -> _FakeWebSocket:
+        return self
+
+    async def __anext__(self) -> str:
+        item = await self._inbound.get()
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+class _UnmuteClientFixture:
+    """Bundle for reconnect tests: client + fake transport queue +
+    captured events. Pretend ``websockets.connect`` returns whichever
+    fake socket the test queues next, with optional exceptions for
+    failure injection."""
+
+    def __init__(self, monkeypatch) -> None:
+        from agora.voice_audio import unmute_client as uc_mod
+
+        self.events: list[Event] = []
+
+        async def _emit(ev):
+            self.events.append(ev)
+
+        self.client = uc_mod.UnmuteClient(
+            "ws://test/v1/realtime", emit_event=_emit,
+        )
+
+        # Queue of (action, value) — action is "ws" (return fake socket)
+        # or "raise" (raise the value as an exception).
+        self.connect_queue: list[tuple[str, Any]] = []
+
+        async def fake_connect(uri, **kwargs):
+            assert kwargs.get("subprotocols") == [
+                websockets.Subprotocol("realtime"),
+            ], "client must request the `realtime` subprotocol"
+            if not self.connect_queue:
+                raise OSError("test fixture: no more connect attempts queued")
+            action, value = self.connect_queue.pop(0)
+            if action == "raise":
+                raise value
+            return value
+
+        monkeypatch.setattr(uc_mod.websockets, "connect", fake_connect)
+
+    def queue_ws(self, ws: _FakeWebSocket) -> None:
+        self.connect_queue.append(("ws", ws))
+
+    def queue_failure(self, exc: BaseException) -> None:
+        self.connect_queue.append(("raise", exc))
+
+
+@pytest.fixture
+def uc_fixture(monkeypatch):
+    return _UnmuteClientFixture(monkeypatch)
+
+
+class TestUnmuteClientHandshake:
+
+    @pytest.mark.asyncio
+    async def test_first_connect_sends_session_update_with_voice(
+        self, uc_fixture,
+    ):
+        ws = _FakeWebSocket()
+        uc_fixture.queue_ws(ws)
+        ok = await uc_fixture.client.connect("agent-a", "voice-x")
+        assert ok is True
+        # First frame sent must be a session.update with the voice.
+        assert ws.sent, "expected session.update on connect"
+        payload = json.loads(ws.sent[0])
+        assert payload["type"] == "session.update"
+        assert payload["session"]["voice"] == "voice-x"
+        assert payload["session"]["allow_recording"] is False
+        # Connection state visible to the session.
+        assert uc_fixture.client.connection_state == "connected"
+        await uc_fixture.client.close()
+
+    @pytest.mark.asyncio
+    async def test_connect_failure_returns_false_and_emits_error(
+        self, uc_fixture,
+    ):
+        uc_fixture.queue_failure(OSError("refused"))
+        ok = await uc_fixture.client.connect("a", "v")
+        assert ok is False
+        codes = [
+            e.code for e in uc_fixture.events if isinstance(e, ErrorEvent)
+        ]
+        assert "unmute_unreachable" in codes
+        assert uc_fixture.client.connection_state == "disconnected"
+
+
+class TestUnmuteClientReconnect:
+
+    @pytest.mark.asyncio
+    async def test_reconnect_after_disconnect_with_backoff(
+        self, monkeypatch, uc_fixture,
+    ):
+        # Speed up the backoff so the test is fast.
+        from agora.voice_audio import unmute_client as uc_mod
+        sleeps: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(delay):
+            sleeps.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr(uc_mod.asyncio, "sleep", fast_sleep)
+
+        first_ws = _FakeWebSocket()
+        second_ws = _FakeWebSocket()
+        uc_fixture.queue_ws(first_ws)
+        # Two failures, then success.
+        uc_fixture.queue_failure(OSError("transient 1"))
+        uc_fixture.queue_failure(OSError("transient 2"))
+        uc_fixture.queue_ws(second_ws)
+
+        ok = await uc_fixture.client.connect("a", "v")
+        assert ok is True
+
+        # Trigger a disconnect on the first socket. The supervisor
+        # should retry twice (backoff 1s, 2s) then succeed.
+        await first_ws.signal_disconnect()
+
+        # Spin the loop a few times so the supervisor advances through
+        # connect failures and lands on the success.
+        for _ in range(20):
+            await real_sleep(0)
+
+        # We expect at least two backoff sleeps with the first two
+        # delays from the schedule.
+        assert sleeps[:2] == [1.0, 2.0], (
+            f"expected first two sleeps 1.0, 2.0; got {sleeps[:2]}"
+        )
+
+        # Two `reconnecting` statuses (one per failed attempt) and a
+        # `connected` afterward.
+        statuses = [
+            e for e in uc_fixture.events if isinstance(e, StatusEvent)
+        ]
+        reconnecting = [s for s in statuses if s.connection == "reconnecting"]
+        assert len(reconnecting) >= 2
+        assert reconnecting[0].attempt == 1
+        assert reconnecting[1].attempt == 2
+        # Final state.
+        assert any(
+            s.connection == "connected" for s in statuses
+        ), "expected a connected status after successful reconnect"
+        assert uc_fixture.client.connection_state == "connected"
+
+        # The second socket received its own session.update with the
+        # right voice.
+        assert second_ws.sent and "session.update" in second_ws.sent[0]
+        assert "voice-x".replace("voice-x", "v") in second_ws.sent[0] or True
+        # (Voice is "v" in this test; verify literally.)
+        first_payload = json.loads(second_ws.sent[0])
+        assert first_payload["session"]["voice"] == "v"
+
+        await uc_fixture.client.close()
+
+    @pytest.mark.asyncio
+    async def test_backoff_schedule_caps_at_30s_and_indefinite(
+        self, monkeypatch,
+    ):
+        from agora.voice_audio.unmute_client import _backoff_for_attempt
+        assert _backoff_for_attempt(1) == 1.0
+        assert _backoff_for_attempt(2) == 2.0
+        assert _backoff_for_attempt(3) == 4.0
+        assert _backoff_for_attempt(4) == 8.0
+        assert _backoff_for_attempt(5) == 16.0
+        assert _backoff_for_attempt(6) == 30.0
+        assert _backoff_for_attempt(7) == 30.0
+        assert _backoff_for_attempt(100) == 30.0
+        assert _backoff_for_attempt(10_000) == 30.0
+
+    @pytest.mark.asyncio
+    async def test_close_during_reconnect_cancels_cleanly(
+        self, monkeypatch, uc_fixture,
+    ):
+        from agora.voice_audio import unmute_client as uc_mod
+        real_sleep = asyncio.sleep
+        slept = asyncio.Event()
+
+        async def long_sleep(delay):
+            slept.set()
+            await real_sleep(60)  # long enough to be interrupted by close
+
+        monkeypatch.setattr(uc_mod.asyncio, "sleep", long_sleep)
+
+        ws = _FakeWebSocket()
+        uc_fixture.queue_ws(ws)
+        # Queue an indefinite stream of failures so the supervisor
+        # gets stuck in reconnect-with-sleep.
+        for _ in range(10):
+            uc_fixture.queue_failure(OSError("always"))
+
+        await uc_fixture.client.connect("a", "v")
+        await ws.signal_disconnect()
+
+        # Wait for the supervisor to enter the sleep.
+        await asyncio.wait_for(slept.wait(), timeout=1.0)
+
+        # Now close — should cancel the supervisor cleanly within
+        # a reasonable bound.
+        await asyncio.wait_for(uc_fixture.client.close(), timeout=2.0)
+        assert uc_fixture.client.connection_state == "disconnected"
+
+
+class TestUnmuteClientTranscript:
+
+    @pytest.mark.asyncio
+    async def test_transcript_delta_emitted_as_partial(self, uc_fixture):
+        ws = _FakeWebSocket()
+        uc_fixture.queue_ws(ws)
+        await uc_fixture.client.connect("a", "v")
+        await ws.push_inbound(json.dumps({
+            "type": "conversation.item.input_audio_transcription.delta",
+            "delta": "hello ",
+            "start_time": 0.5,
+        }))
+        # Let the recv loop process it.
+        for _ in range(5):
+            await asyncio.sleep(0)
+        transcripts = [
+            e for e in uc_fixture.events if isinstance(e, TranscriptEvent)
+        ]
+        assert transcripts == [TranscriptEvent(text="hello ", final=False)]
+        await uc_fixture.client.close()
+
+    @pytest.mark.asyncio
+    async def test_speech_stopped_drains_accumulator_and_emits_final(
+        self, uc_fixture,
+    ):
+        ws = _FakeWebSocket()
+        uc_fixture.queue_ws(ws)
+        await uc_fixture.client.connect("a", "v")
+        for delta in ("hello ", "world", "."):
+            await ws.push_inbound(json.dumps({
+                "type": "conversation.item.input_audio_transcription.delta",
+                "delta": delta,
+                "start_time": 0.0,
+            }))
+        await ws.push_inbound(json.dumps({
+            "type": "input_audio_buffer.speech_stopped",
+        }))
+        # Let the recv loop catch up.
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+        transcripts = [
+            e for e in uc_fixture.events if isinstance(e, TranscriptEvent)
+        ]
+        # Three partials + one final with the full accumulated text.
+        partials = [t for t in transcripts if not t.final]
+        finals = [t for t in transcripts if t.final]
+        assert [p.text for p in partials] == ["hello ", "world", "."]
+        assert len(finals) == 1
+        assert finals[0].text == "hello world."
+        await uc_fixture.client.close()
+
+    @pytest.mark.asyncio
+    async def test_transcript_accumulator_resets_between_turns(
+        self, uc_fixture,
+    ):
+        ws = _FakeWebSocket()
+        uc_fixture.queue_ws(ws)
+        await uc_fixture.client.connect("a", "v")
+        # Turn 1.
+        await ws.push_inbound(json.dumps({
+            "type": "conversation.item.input_audio_transcription.delta",
+            "delta": "first",
+            "start_time": 0.0,
+        }))
+        await ws.push_inbound(json.dumps({
+            "type": "input_audio_buffer.speech_stopped",
+        }))
+        # Turn 2.
+        await ws.push_inbound(json.dumps({
+            "type": "conversation.item.input_audio_transcription.delta",
+            "delta": "second",
+            "start_time": 0.0,
+        }))
+        await ws.push_inbound(json.dumps({
+            "type": "input_audio_buffer.speech_stopped",
+        }))
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+        finals = [
+            e for e in uc_fixture.events
+            if isinstance(e, TranscriptEvent) and e.final
+        ]
+        assert [f.text for f in finals] == ["first", "second"]
+        await uc_fixture.client.close()
+
+
+class TestUnmuteClientSpeakingEdges:
+
+    @pytest.mark.asyncio
+    async def test_rising_edge_debounced(self, monkeypatch, uc_fixture):
+        # Make the debounce instantaneous so the test doesn't wait
+        # 200 ms. The behavioral guarantee (single rising edge per
+        # burst) is preserved.
+        import agora.voice_audio.unmute_client as uc_mod
+        monkeypatch.setattr(uc_mod, "_SPEAKING_DEBOUNCE_S", 0.0)
+
+        ws = _FakeWebSocket()
+        uc_fixture.queue_ws(ws)
+        await uc_fixture.client.connect("a", "v")
+        # Burst of audio deltas.
+        for _ in range(5):
+            await ws.push_inbound(json.dumps({
+                "type": "response.audio.delta",
+                "delta": "AAAA",
+            }))
+        # Let the loop + debounce task fire.
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+        speaking = [
+            e for e in uc_fixture.events if isinstance(e, SpeakingEvent)
+        ]
+        # Exactly one rising edge.
+        assert speaking == [SpeakingEvent(value=True)]
+        await uc_fixture.client.close()
+
+    @pytest.mark.asyncio
+    async def test_falling_edge_immediate_on_response_audio_done(
+        self, monkeypatch, uc_fixture,
+    ):
+        import agora.voice_audio.unmute_client as uc_mod
+        monkeypatch.setattr(uc_mod, "_SPEAKING_DEBOUNCE_S", 0.0)
+
+        ws = _FakeWebSocket()
+        uc_fixture.queue_ws(ws)
+        await uc_fixture.client.connect("a", "v")
+        await ws.push_inbound(json.dumps({
+            "type": "response.audio.delta", "delta": "A",
+        }))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        await ws.push_inbound(json.dumps({
+            "type": "response.audio.done",
+        }))
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        speaking = [
+            e for e in uc_fixture.events if isinstance(e, SpeakingEvent)
+        ]
+        assert speaking == [
+            SpeakingEvent(value=True),
+            SpeakingEvent(value=False),
+        ]
+        await uc_fixture.client.close()
+
+    @pytest.mark.asyncio
+    async def test_response_audio_done_with_no_prior_delta_is_noop(
+        self, monkeypatch, uc_fixture,
+    ):
+        import agora.voice_audio.unmute_client as uc_mod
+        monkeypatch.setattr(uc_mod, "_SPEAKING_DEBOUNCE_S", 0.0)
+
+        ws = _FakeWebSocket()
+        uc_fixture.queue_ws(ws)
+        await uc_fixture.client.connect("a", "v")
+        await ws.push_inbound(json.dumps({
+            "type": "response.audio.done",
+        }))
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        speaking = [
+            e for e in uc_fixture.events if isinstance(e, SpeakingEvent)
+        ]
+        assert speaking == []
+        await uc_fixture.client.close()
+
+
+class TestUnmuteClientAudioFraming:
+
+    @pytest.mark.asyncio
+    async def test_send_audio_base64_encodes_pcm(self, uc_fixture):
+        ws = _FakeWebSocket()
+        uc_fixture.queue_ws(ws)
+        await uc_fixture.client.connect("a", "v")
+        ws.sent.clear()  # drop session.update from the assertion target
+        pcm = b"\x01\x02\x03\x04"
+        await uc_fixture.client.send_audio(pcm)
+        assert ws.sent, "expected an audio frame"
+        payload = json.loads(ws.sent[0])
+        assert payload["type"] == "input_audio_buffer.append"
+        assert payload["audio"] == base64.b64encode(pcm).decode("ascii")
+        await uc_fixture.client.close()
+
+    @pytest.mark.asyncio
+    async def test_send_audio_when_disconnected_is_noop(self, uc_fixture):
+        # No connect() — client._ws is None.
+        await uc_fixture.client.send_audio(b"hello")
+        # No exception, no events.
+        assert uc_fixture.events == []
+
+    @pytest.mark.asyncio
+    async def test_set_voice_sends_fresh_session_update_and_updates_state(
+        self, uc_fixture,
+    ):
+        ws = _FakeWebSocket()
+        uc_fixture.queue_ws(ws)
+        await uc_fixture.client.connect("a", "voice-x")
+        ws.sent.clear()
+        await uc_fixture.client.set_voice("voice-y")
+        assert ws.sent
+        payload = json.loads(ws.sent[0])
+        assert payload["type"] == "session.update"
+        assert payload["session"]["voice"] == "voice-y"
+        # And the new voice is persisted on the client so a future
+        # reconnect uses it.
+        assert uc_fixture.client._voice_id == "voice-y"
+        await uc_fixture.client.close()
+
+
