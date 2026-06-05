@@ -1408,6 +1408,7 @@ def schedule_disable(schedule_id: str) -> None:
 # attach themselves to the `cli` group via @cli.command() decorators at
 # import time. Keep these at the bottom so `cli` is fully defined first.
 from agora.cli import voice_shim as _voice_shim  # noqa: E402, F401
+from agora.cli import voice_audio as _voice_audio  # noqa: E402, F401
 
 
 if __name__ == "__main__":

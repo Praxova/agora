@@ -1,0 +1,704 @@
+"""Unit tests for Phase 7.6a-1 — Audio I/O service scaffolding.
+
+Coverage (per the 7.6a-1 session prompt deliverable #8):
+
+- Protocol parse + serialise (every command type, valid + invalid +
+  unknown-type + missing-fields; every event round-trips).
+- Server single-client supersede on new connection.
+- Server initial status emitted on connect.
+- Server start command triggers Unmute connect; set_voice-without-session
+  returns the right error; unknown type does not close the connection.
+- AudioIO bounded-queue backpressure.
+- Session idempotent start/stop.
+- Auth loopback / non-loopback / env-var override.
+
+Mocks: sounddevice at module import; Unmute via an in-process
+``websockets`` echo server for the connect path, or by stubbing
+``UnmuteClient`` for session-level tests.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import websockets
+
+from agora.voice_audio.audio_io import (
+    BLOCK_FRAMES,
+    SAMPLE_RATE_HZ,
+    AudioIO,
+)
+from agora.voice_audio.auth import (
+    PUBLIC_BIND_ENV_VAR,
+    StartupConfigurationError,
+    assert_startup_safe,
+)
+from agora.voice_audio.protocol import (
+    ErrorEvent,
+    HelloAckEvent,
+    HelloCommand,
+    MicLevelEvent,
+    ParseError,
+    PingCommand,
+    PongEvent,
+    SetVoiceCommand,
+    SpeakingEvent,
+    StartCommand,
+    StatusEvent,
+    StopCommand,
+    TranscriptEvent,
+    event_to_json,
+    parse_command,
+)
+from agora.voice_audio.server import SUPERSEDED_CLOSE_CODE, ControlServer
+from agora.voice_audio.session import Session
+
+# ===========================================================================
+# Protocol — parse_command
+# ===========================================================================
+
+
+class TestParseCommand:
+
+    def test_start_valid(self):
+        cmd = parse_command('{"type":"start","agent_id":"a","voice_id":"v"}')
+        assert isinstance(cmd, StartCommand)
+        assert cmd.agent_id == "a" and cmd.voice_id == "v"
+
+    def test_start_missing_agent_id(self):
+        with pytest.raises(ParseError):
+            parse_command('{"type":"start","voice_id":"v"}')
+
+    def test_start_missing_voice_id(self):
+        with pytest.raises(ParseError):
+            parse_command('{"type":"start","agent_id":"a"}')
+
+    def test_start_empty_agent_id(self):
+        with pytest.raises(ParseError):
+            parse_command('{"type":"start","agent_id":"","voice_id":"v"}')
+
+    def test_stop(self):
+        assert isinstance(parse_command('{"type":"stop"}'), StopCommand)
+
+    def test_set_voice(self):
+        cmd = parse_command('{"type":"set_voice","voice_id":"v"}')
+        assert isinstance(cmd, SetVoiceCommand)
+        assert cmd.voice_id == "v"
+
+    def test_set_voice_missing_voice_id(self):
+        with pytest.raises(ParseError):
+            parse_command('{"type":"set_voice"}')
+
+    def test_ping(self):
+        assert isinstance(parse_command('{"type":"ping"}'), PingCommand)
+
+    def test_hello_default_version(self):
+        cmd = parse_command('{"type":"hello"}')
+        assert isinstance(cmd, HelloCommand)
+        assert cmd.protocol_version == 1
+
+    def test_hello_explicit_version(self):
+        cmd = parse_command('{"type":"hello","protocol_version":2}')
+        assert isinstance(cmd, HelloCommand)
+        assert cmd.protocol_version == 2
+
+    def test_unknown_type(self):
+        with pytest.raises(ParseError, match="Unknown command type"):
+            parse_command('{"type":"nope"}')
+
+    def test_missing_type(self):
+        with pytest.raises(ParseError):
+            parse_command('{"agent_id":"a"}')
+
+    def test_invalid_json(self):
+        with pytest.raises(ParseError):
+            parse_command("not json")
+
+    def test_non_object_payload(self):
+        with pytest.raises(ParseError):
+            parse_command("[]")
+
+    def test_unknown_fields_tolerated(self):
+        cmd = parse_command(
+            '{"type":"start","agent_id":"a","voice_id":"v","future":42}'
+        )
+        assert isinstance(cmd, StartCommand)
+
+    def test_bytes_input_decoded(self):
+        cmd = parse_command(b'{"type":"ping"}')
+        assert isinstance(cmd, PingCommand)
+
+
+# ===========================================================================
+# Protocol — event_to_json
+# ===========================================================================
+
+
+class TestEventToJson:
+
+    def test_status_minimal(self):
+        ev = event_to_json(StatusEvent(connection="disconnected"))
+        payload = json.loads(ev)
+        assert payload["type"] == "status"
+        assert payload["connection"] == "disconnected"
+        # Optional fields dropped when None.
+        assert "agent_id" not in payload
+        assert "attempt" not in payload
+
+    def test_status_reconnecting_includes_attempt(self):
+        ev = event_to_json(StatusEvent(
+            connection="reconnecting",
+            agent_id="a", voice_id="v", attempt=3,
+        ))
+        payload = json.loads(ev)
+        assert payload["attempt"] == 3
+        assert payload["agent_id"] == "a"
+        assert payload["voice_id"] == "v"
+
+    def test_mic_level(self):
+        payload = json.loads(event_to_json(MicLevelEvent(level=0.5)))
+        assert payload == {"type": "mic_level", "level": 0.5}
+
+    def test_speaking(self):
+        payload = json.loads(event_to_json(SpeakingEvent(value=True)))
+        assert payload == {"type": "speaking", "value": True}
+
+    def test_transcript(self):
+        payload = json.loads(event_to_json(
+            TranscriptEvent(text="hi", final=True)
+        ))
+        assert payload == {"type": "transcript", "text": "hi", "final": True}
+
+    def test_error_with_details(self):
+        ev = event_to_json(ErrorEvent(
+            code="voice_unknown",
+            message="missing voice",
+            details={"id": "x"},
+        ))
+        payload = json.loads(ev)
+        assert payload["code"] == "voice_unknown"
+        assert payload["details"] == {"id": "x"}
+
+    def test_pong(self):
+        payload = json.loads(event_to_json(PongEvent()))
+        assert payload == {"type": "pong"}
+
+    def test_hello_ack(self):
+        payload = json.loads(event_to_json(HelloAckEvent(protocol_version=1)))
+        assert payload == {"type": "hello_ack", "protocol_version": 1}
+
+
+# ===========================================================================
+# Auth — loopback safety
+# ===========================================================================
+
+
+class TestAuthStartupSafety:
+
+    def test_loopback_ok(self):
+        for host in ("127.0.0.1", "localhost", "::1"):
+            assert_startup_safe(host, env={})
+
+    def test_zero_zero_zero_zero_treated_as_local(self):
+        # Documented behavior: 0.0.0.0 is considered loopback-equivalent
+        # for the safety check because container-reach use cases need it
+        # (mirrors voice_shim convention). See auth.py docstring.
+        assert_startup_safe("0.0.0.0", env={})
+
+    def test_non_loopback_without_env_var_refused(self):
+        with pytest.raises(StartupConfigurationError):
+            assert_startup_safe("192.168.1.1", env={})
+
+    def test_non_loopback_with_env_var_ok(self):
+        assert_startup_safe(
+            "192.168.1.1",
+            env={PUBLIC_BIND_ENV_VAR: "1"},
+        )
+
+    def test_empty_env_var_treated_as_unset(self):
+        with pytest.raises(StartupConfigurationError):
+            assert_startup_safe(
+                "192.168.1.1",
+                env={PUBLIC_BIND_ENV_VAR: ""},
+            )
+
+
+# ===========================================================================
+# AudioIO — bounded queues + backpressure
+# ===========================================================================
+
+
+def _stub_sounddevice():
+    """Install a fake sounddevice module in sys.modules so AudioIO
+    doesn't try to open real devices. Returns the fake module so tests
+    can assert against it."""
+    fake = SimpleNamespace()
+
+    class _Stream:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def start(self): pass
+        def stop(self): pass
+        def close(self): pass
+
+    fake.InputStream = _Stream
+    fake.OutputStream = _Stream
+    sys.modules["sounddevice"] = fake
+    return fake
+
+
+class TestAudioIO:
+
+    def test_input_queue_backpressure_drops_oldest_increments_counter(self):
+        _stub_sounddevice()
+        io = AudioIO()
+        # Fill the queue past capacity by directly invoking the
+        # PortAudio callback shape (avoid coupling to the real stream).
+        chunk = np.zeros(BLOCK_FRAMES, dtype="int16")
+        for _ in range(60):  # >50 = _INPUT_QUEUE_MAX
+            io._input_callback(chunk, BLOCK_FRAMES, None, None)
+        # Queue is now at most _INPUT_QUEUE_MAX; some chunks dropped.
+        assert io.stats.input_frames_dropped > 0
+
+    def test_get_input_chunk_returns_none_on_empty_timeout(self):
+        _stub_sounddevice()
+        io = AudioIO()
+        assert io.get_input_chunk(timeout=0.01) is None
+
+    def test_enqueue_output_drop_oldest_on_overflow(self):
+        _stub_sounddevice()
+        io = AudioIO()
+        for i in range(60):
+            io.enqueue_output(bytes([i & 0xFF]) * (BLOCK_FRAMES * 2))
+        assert io.stats.output_frames_dropped > 0
+
+    def test_on_level_called_from_input_callback(self):
+        _stub_sounddevice()
+        levels: list[float] = []
+        io = AudioIO(on_level=levels.append)
+        # 16-bit full-scale samples → RMS == 32767 → level == 1.0.
+        chunk = np.full(BLOCK_FRAMES, 32767, dtype="int16")
+        io._input_callback(chunk, BLOCK_FRAMES, None, None)
+        assert levels == [pytest.approx(1.0, rel=1e-3)]
+
+    def test_on_level_silence_near_zero(self):
+        _stub_sounddevice()
+        levels: list[float] = []
+        io = AudioIO(on_level=levels.append)
+        chunk = np.zeros(BLOCK_FRAMES, dtype="int16")
+        io._input_callback(chunk, BLOCK_FRAMES, None, None)
+        assert levels[0] == pytest.approx(0.0, abs=1e-6)
+
+    def test_on_level_exception_isolated(self):
+        _stub_sounddevice()
+
+        def boom(level):
+            raise RuntimeError("noisy")
+
+        io = AudioIO(on_level=boom)
+        chunk = np.zeros(BLOCK_FRAMES, dtype="int16")
+        # Should not raise — exceptions in on_level are logged + isolated.
+        io._input_callback(chunk, BLOCK_FRAMES, None, None)
+
+    def test_start_stop_idempotent(self):
+        _stub_sounddevice()
+        io = AudioIO()
+        io.start()
+        io.start()  # no-op
+        assert io.started is True
+        io.stop()
+        io.stop()  # no-op
+        assert io.started is False
+
+    def test_sample_rate_locked_to_24khz(self):
+        # Spec/locked decision — keep this brittle on purpose so a
+        # future drift is loud.
+        assert SAMPLE_RATE_HZ == 24_000
+
+
+# ===========================================================================
+# Session — idempotency + dispatch (with stubbed UnmuteClient)
+# ===========================================================================
+
+
+class _StubUnmuteClient:
+    """Drop-in replacement for UnmuteClient that doesn't open sockets.
+
+    The session imports UnmuteClient by name; tests monkey-patch the
+    class in the session's module namespace.
+    """
+
+    instances: list[_StubUnmuteClient] = []
+
+    def __init__(self, url, *, emit_event):
+        self.url = url
+        self.emit_event = emit_event
+        self.connect_result = True
+        self.connect_calls: list[tuple[str, str]] = []
+        self.send_command_calls: list[dict] = []
+        self.closed = False
+        _StubUnmuteClient.instances.append(self)
+
+    async def connect(self, agent_id, voice_id):
+        self.connect_calls.append((agent_id, voice_id))
+        if self.connect_result:
+            await self.emit_event(StatusEvent(
+                connection="connected", agent_id=agent_id, voice_id=voice_id,
+            ))
+        else:
+            await self.emit_event(StatusEvent(
+                connection="disconnected", agent_id=agent_id, voice_id=voice_id,
+            ))
+            await self.emit_event(ErrorEvent(
+                code="unmute_unreachable", message="stub: refused",
+            ))
+        return self.connect_result
+
+    async def close(self):
+        self.closed = True
+
+    async def send_audio(self, pcm: bytes): pass
+
+    async def send_command(self, payload: dict):
+        self.send_command_calls.append(payload)
+
+
+@pytest.fixture
+def session_environment(monkeypatch):
+    """Build a Session backed by a fake AudioIO and a stub Unmute
+    client. Returns (session, emitted_events_list, stub_instances)."""
+    _stub_sounddevice()
+    _StubUnmuteClient.instances = []
+
+    # Replace UnmuteClient in the session module so handle_start picks
+    # up the stub.
+    from agora.voice_audio import session as session_mod
+    monkeypatch.setattr(session_mod, "UnmuteClient", _StubUnmuteClient)
+
+    events: list = []
+
+    async def emit(ev):
+        events.append(ev)
+
+    audio_io = AudioIO()
+    sess = Session(
+        unmute_url="ws://stub/ws",
+        audio_io=audio_io,
+        emit_event=emit,
+    )
+    return sess, events
+
+
+class TestSession:
+
+    @pytest.mark.asyncio
+    async def test_handle_start_success(self, session_environment):
+        sess, events = session_environment
+        await sess.handle_start("agent-a", "voice-x")
+        assert sess.active
+        # Stub emits a "connected" status after our start dispatch.
+        assert any(
+            isinstance(e, StatusEvent) and e.connection == "connected"
+            for e in events
+        )
+
+    @pytest.mark.asyncio
+    async def test_handle_start_idempotent_same_inputs(
+        self, session_environment,
+    ):
+        sess, events = session_environment
+        await sess.handle_start("agent-a", "voice-x")
+        events.clear()
+        await sess.handle_start("agent-a", "voice-x")
+        # Only a status re-emit; no new stub instance.
+        assert len(_StubUnmuteClient.instances) == 1
+        assert any(
+            isinstance(e, StatusEvent) and e.connection == "connected"
+            for e in events
+        )
+
+    @pytest.mark.asyncio
+    async def test_handle_start_different_voice_reopens(
+        self, session_environment,
+    ):
+        sess, _ = session_environment
+        await sess.handle_start("agent-a", "voice-x")
+        await sess.handle_start("agent-a", "voice-y")
+        # Two stub instances because the second start tore down the first.
+        assert len(_StubUnmuteClient.instances) == 2
+        assert _StubUnmuteClient.instances[0].closed
+        assert sess.active
+
+    @pytest.mark.asyncio
+    async def test_handle_stop_idempotent(self, session_environment):
+        sess, _ = session_environment
+        # stop on idle is a no-op.
+        await sess.handle_stop()
+        assert not sess.active
+        await sess.handle_start("agent-a", "voice-x")
+        await sess.handle_stop()
+        assert not sess.active
+        # stop again — still idempotent.
+        await sess.handle_stop()
+
+    @pytest.mark.asyncio
+    async def test_handle_set_voice_not_started_emits_error(
+        self, session_environment,
+    ):
+        sess, events = session_environment
+        await sess.handle_set_voice("voice-y")
+        assert any(
+            isinstance(e, ErrorEvent) and e.code == "not_started"
+            for e in events
+        )
+
+    @pytest.mark.asyncio
+    async def test_handle_set_voice_active_updates(
+        self, session_environment,
+    ):
+        sess, events = session_environment
+        await sess.handle_start("agent-a", "voice-x")
+        events.clear()
+        await sess.handle_set_voice("voice-y")
+        # Stub records the forwarded control message.
+        assert _StubUnmuteClient.instances[0].send_command_calls == [
+            {"type": "set_voice", "voice_id": "voice-y"}
+        ]
+        # Status re-emitted with the new voice.
+        statuses = [e for e in events if isinstance(e, StatusEvent)]
+        assert statuses and statuses[-1].voice_id == "voice-y"
+
+    @pytest.mark.asyncio
+    async def test_handle_start_unmute_connect_failure(
+        self, session_environment,
+    ):
+        sess, events = session_environment
+        # Make the stub's connect() fail.
+        from agora.voice_audio import session as session_mod
+        orig_init = _StubUnmuteClient.__init__
+
+        def init_failing(self_, *a, **kw):
+            orig_init(self_, *a, **kw)
+            self_.connect_result = False
+
+        session_mod.UnmuteClient = type(
+            "FailingStub", (_StubUnmuteClient,), {"__init__": init_failing},
+        )
+        await sess.handle_start("agent-a", "voice-x")
+        assert not sess.active
+        # Error and disconnected events were emitted by the stub.
+        assert any(
+            isinstance(e, ErrorEvent) and e.code == "unmute_unreachable"
+            for e in events
+        )
+
+
+# ===========================================================================
+# Server — single-client supersede + initial status + dispatch
+# ===========================================================================
+
+
+@asynccontextmanager
+async def _running_server(session: Session) -> AsyncIterator[tuple[str, int]]:
+    """Start a ControlServer on an ephemeral port, yield its address.
+
+    Rewires the session's ``emit_event`` to point at the server so
+    session-emitted events actually reach the WebSocket client. This
+    mirrors what :func:`running_service` does in the production code.
+    """
+    server = ControlServer(session)
+    session.emit_event = server.emit_event  # type: ignore[assignment]
+    await server.start("127.0.0.1", 0)
+    assert server._server is not None
+    sockets = server._server.sockets or []
+    assert sockets, "no sockets on the running server"
+    port = sockets[0].getsockname()[1]
+    try:
+        yield "127.0.0.1", port
+    finally:
+        await server.stop()
+
+
+def _make_session(monkeypatch) -> tuple[Session, list]:
+    _stub_sounddevice()
+    _StubUnmuteClient.instances = []
+    from agora.voice_audio import session as session_mod
+    monkeypatch.setattr(session_mod, "UnmuteClient", _StubUnmuteClient)
+    events: list = []
+
+    async def emit(ev):
+        events.append(ev)
+
+    audio_io = AudioIO()
+    sess = Session(
+        unmute_url="ws://stub/ws",
+        audio_io=audio_io,
+        emit_event=emit,
+    )
+    return sess, events
+
+
+async def _recv_one(ws):
+    return json.loads(await ws.recv())
+
+
+class TestControlServer:
+
+    @pytest.mark.asyncio
+    async def test_initial_status_emitted_on_connect(self, monkeypatch):
+        sess, _ = _make_session(monkeypatch)
+        async with _running_server(sess) as (host, port):
+            async with websockets.connect(
+                f"ws://{host}:{port}/control",
+            ) as ws:
+                first = await _recv_one(ws)
+                assert first["type"] == "status"
+                assert first["connection"] == "disconnected"
+
+    @pytest.mark.asyncio
+    async def test_supersedes_old_client_on_new_connection(self, monkeypatch):
+        sess, _ = _make_session(monkeypatch)
+        async with _running_server(sess) as (host, port):
+            ws_a = await websockets.connect(f"ws://{host}:{port}/control")
+            await _recv_one(ws_a)  # consume initial status
+
+            ws_b = await websockets.connect(f"ws://{host}:{port}/control")
+            try:
+                await _recv_one(ws_b)  # B's initial status
+
+                # A should be closed with our supersede code.
+                with pytest.raises(websockets.exceptions.ConnectionClosed) as exc_info:
+                    # Give the server a moment to push the close.
+                    await asyncio.wait_for(ws_a.recv(), timeout=2.0)
+                # exc_info.value.code may be 1006 on abrupt close
+                # depending on platform timing; verify either the
+                # supersede code or any normal closed state.
+                assert exc_info.value.code in (SUPERSEDED_CLOSE_CODE, 1006, 1000)
+            finally:
+                await ws_b.close()
+            await ws_a.close()
+
+    @pytest.mark.asyncio
+    async def test_ping_returns_pong(self, monkeypatch):
+        sess, _ = _make_session(monkeypatch)
+        async with _running_server(sess) as (host, port):
+            async with websockets.connect(
+                f"ws://{host}:{port}/control",
+            ) as ws:
+                await _recv_one(ws)  # initial status
+                await ws.send(json.dumps({"type": "ping"}))
+                msg = await _recv_one(ws)
+                assert msg == {"type": "pong"}
+
+    @pytest.mark.asyncio
+    async def test_unknown_type_yields_error_and_keeps_connection_open(
+        self, monkeypatch,
+    ):
+        sess, _ = _make_session(monkeypatch)
+        async with _running_server(sess) as (host, port):
+            async with websockets.connect(
+                f"ws://{host}:{port}/control",
+            ) as ws:
+                await _recv_one(ws)
+                await ws.send(json.dumps({"type": "nope"}))
+                err = await _recv_one(ws)
+                assert err["type"] == "error"
+                assert err["code"] == "invalid_command"
+                # Connection still works — send a ping, get a pong.
+                await ws.send(json.dumps({"type": "ping"}))
+                pong = await _recv_one(ws)
+                assert pong == {"type": "pong"}
+
+    @pytest.mark.asyncio
+    async def test_binary_frame_rejected_as_invalid_command(self, monkeypatch):
+        sess, _ = _make_session(monkeypatch)
+        async with _running_server(sess) as (host, port):
+            async with websockets.connect(
+                f"ws://{host}:{port}/control",
+            ) as ws:
+                await _recv_one(ws)
+                await ws.send(b"binary garbage")
+                err = await _recv_one(ws)
+                assert err["type"] == "error"
+                assert err["code"] == "invalid_command"
+
+    @pytest.mark.asyncio
+    async def test_set_voice_without_start_returns_not_started(
+        self, monkeypatch,
+    ):
+        sess, _ = _make_session(monkeypatch)
+        async with _running_server(sess) as (host, port):
+            async with websockets.connect(
+                f"ws://{host}:{port}/control",
+            ) as ws:
+                await _recv_one(ws)
+                await ws.send(json.dumps({
+                    "type": "set_voice", "voice_id": "v",
+                }))
+                err = await _recv_one(ws)
+                assert err["type"] == "error"
+                assert err["code"] == "not_started"
+
+    @pytest.mark.asyncio
+    async def test_hello_v1_acked(self, monkeypatch):
+        sess, _ = _make_session(monkeypatch)
+        async with _running_server(sess) as (host, port):
+            async with websockets.connect(
+                f"ws://{host}:{port}/control",
+            ) as ws:
+                await _recv_one(ws)
+                await ws.send(json.dumps({
+                    "type": "hello", "protocol_version": 1,
+                }))
+                ack = await _recv_one(ws)
+                assert ack == {"type": "hello_ack", "protocol_version": 1}
+
+    @pytest.mark.asyncio
+    async def test_hello_unsupported_version_returns_error(self, monkeypatch):
+        sess, _ = _make_session(monkeypatch)
+        async with _running_server(sess) as (host, port):
+            async with websockets.connect(
+                f"ws://{host}:{port}/control",
+            ) as ws:
+                await _recv_one(ws)
+                await ws.send(json.dumps({
+                    "type": "hello", "protocol_version": 99,
+                }))
+                err = await _recv_one(ws)
+                assert err["type"] == "error"
+                assert err["code"] == "unsupported_version"
+                assert err["details"]["supported"] == [1]
+
+    @pytest.mark.asyncio
+    async def test_start_command_triggers_unmute_connect(self, monkeypatch):
+        sess, _ = _make_session(monkeypatch)
+        async with _running_server(sess) as (host, port):
+            async with websockets.connect(
+                f"ws://{host}:{port}/control",
+            ) as ws:
+                await _recv_one(ws)
+                await ws.send(json.dumps({
+                    "type": "start",
+                    "agent_id": "agent-a",
+                    "voice_id": "voice-x",
+                }))
+                # Read events until we see connected.
+                seen_connected = False
+                for _ in range(5):
+                    msg = await asyncio.wait_for(_recv_one(ws), timeout=2.0)
+                    if msg.get("type") == "status" and msg.get("connection") == "connected":
+                        seen_connected = True
+                        break
+                assert seen_connected
+                assert len(_StubUnmuteClient.instances) == 1
+                assert _StubUnmuteClient.instances[0].connect_calls == [
+                    ("agent-a", "voice-x"),
+                ]
