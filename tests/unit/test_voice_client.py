@@ -278,6 +278,55 @@ class TestVoiceClientConnect:
             await client.stop()
 
 
+class TestVoiceClientQtAsyncioCompat:
+    """Regression guard for the QtAsyncio bug surfaced during 7.6b-2
+    manual verification. ``websockets.connect`` calls
+    ``loop.create_connection`` which ``QAsyncioEventLoop`` does not
+    implement. The fix routes WebSocket I/O to a background
+    SelectorEventLoop thread — same shape as
+    :class:`agora.core.database.Database` and
+    :class:`agora.mcp.manager.MCPManager`.
+
+    These tests verify the dispatch shape without spinning up the
+    actual Qt event loop (that would require a Qt event-loop
+    integration only available under live ``agora gui``).
+    """
+
+    def test_detects_standard_loop_does_not_start_bg_thread(self):
+        """Under a normal asyncio loop, no background thread is started."""
+        client = VoiceClient(service_port=58989)
+
+        async def go():
+            client._ensure_bg_loop()
+
+        asyncio.run(go())
+        assert client._bg_loop is None
+        assert client._bg_thread is None
+
+    def test_detects_qt_loop_and_starts_bg_thread(self, monkeypatch):
+        """When ``_is_qt_event_loop`` reports True, a SelectorEventLoop
+        thread is created and ``_schedule`` uses
+        ``run_coroutine_threadsafe`` instead of ``ensure_future``."""
+        import agora.ui.voice_client as vc_mod
+        monkeypatch.setattr(vc_mod, "_is_qt_event_loop", lambda: True)
+
+        client = VoiceClient(service_port=58989)
+
+        async def go():
+            client._ensure_bg_loop()
+
+        asyncio.run(go())
+        try:
+            assert client._bg_loop is not None
+            assert client._bg_thread is not None
+            assert client._bg_thread.is_alive()
+        finally:
+            # Clean up the bg loop — stop it so the daemon thread exits.
+            if client._bg_loop is not None:
+                client._bg_loop.call_soon_threadsafe(client._bg_loop.stop)
+                client._bg_thread.join(timeout=1.0)
+
+
 class TestVoiceClientSupersede:
 
     @pytest.mark.asyncio

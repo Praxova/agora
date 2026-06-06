@@ -29,9 +29,11 @@ without ``QueuedConnection`` gymnastics.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import logging
 import os
+import threading
 from typing import Any
 
 import websockets
@@ -40,6 +42,22 @@ from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 logger = logging.getLogger(__name__)
+
+
+def _is_qt_event_loop() -> bool:
+    """True when the current running loop is QtAsyncio's QAsyncioEventLoop.
+
+    QtAsyncio doesn't implement ``loop.create_connection()`` (or
+    ``getaddrinfo``, ``subprocess_exec`` …) — the same class of
+    incompatibility handled by ``core.database`` and ``mcp.manager``.
+    When detected, we dispatch all WebSocket I/O to a background
+    SelectorEventLoop thread.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+        return type(loop).__name__ == "QAsyncioEventLoop"
+    except RuntimeError:
+        return False
 
 
 # Reconnect schedule — mirrors the audio-service side from 7.6a-2
@@ -123,6 +141,7 @@ class VoiceClient(QObject):
         self._url = f"ws://{service_host}:{service_port}/control"
 
         self._supervisor_task: asyncio.Task[None] | None = None
+        self._supervisor_future: concurrent.futures.Future | None = None
         self._ws: ClientConnection | None = None
 
         # Session state — captured at start(), restored on reconnect.
@@ -132,6 +151,46 @@ class VoiceClient(QObject):
 
         # Live state for the chat widget's "current state" reads.
         self._connection_state: str = "disconnected"
+
+        # Background event loop for QtAsyncio compatibility. Lazily
+        # created on first use; one thread per VoiceClient. Not shared
+        # across widgets — each chat widget's voice client has its own
+        # so a stuck client doesn't block another's I/O.
+        self._bg_loop: asyncio.AbstractEventLoop | None = None
+        self._bg_thread: threading.Thread | None = None
+
+    # ------------------------------------------------------------------
+    # Background loop management (QtAsyncio compatibility)
+    # ------------------------------------------------------------------
+
+    def _ensure_bg_loop(self) -> None:
+        """Start a background SelectorEventLoop thread if QtAsyncio is
+        the current running loop. Idempotent — only starts once.
+
+        When NOT under QtAsyncio (tests on a real asyncio loop, CLI
+        startup) we run the supervisor directly on the current loop;
+        no background thread is created.
+        """
+        if self._bg_loop is not None:
+            return
+        if not _is_qt_event_loop():
+            return
+
+        self._bg_loop = asyncio.SelectorEventLoop()
+
+        def _run() -> None:
+            assert self._bg_loop is not None
+            asyncio.set_event_loop_policy(asyncio.DefaultEventLoopPolicy())
+            asyncio.set_event_loop(self._bg_loop)
+            self._bg_loop.run_forever()
+
+        self._bg_thread = threading.Thread(
+            target=_run,
+            daemon=True,
+            name=f"agora-voice-client-{id(self):x}",
+        )
+        self._bg_thread.start()
+        logger.debug("voice-client: started background loop thread")
 
     # ------------------------------------------------------------------
     # Public API — driven by chat widget slots.
@@ -148,32 +207,76 @@ class VoiceClient(QObject):
     def start(self, agent_id: str, voice_id: str) -> None:
         """Begin a voice session for ``agent_id`` using ``voice_id``.
 
-        Synchronous wrapper that schedules the asyncio supervisor.
-        Safe to call from a Qt slot.
+        Synchronous wrapper that schedules the supervisor on either
+        the running loop (standard asyncio) or a background
+        SelectorEventLoop (QtAsyncio). Safe to call from a Qt slot.
 
         Idempotent: a second ``start`` with the same arguments while
         the session is active is a no-op. Different arguments trigger
-        a clean stop + restart.
+        a clean stop + restart on the same loop.
         """
         if self._active:
             if (self._agent_id, self._voice_id) == (agent_id, voice_id):
                 return
             # Different session requested — schedule a stop-then-start.
-            asyncio.ensure_future(self._restart(agent_id, voice_id))
+            self._schedule(self._restart(agent_id, voice_id))
             return
 
         self._agent_id = agent_id
         self._voice_id = voice_id
         self._active = True
-        self._supervisor_task = asyncio.ensure_future(self._supervisor())
+        self._schedule(self._supervisor())
+
+    def _schedule(self, coro) -> None:
+        """Run ``coro`` on the appropriate loop.
+
+        Under QtAsyncio: dispatched to the background SelectorEventLoop
+        via ``run_coroutine_threadsafe`` and tracked as a
+        ``concurrent.futures.Future``.
+
+        Under standard asyncio: scheduled on the current loop via
+        ``asyncio.ensure_future`` and tracked as a normal ``Task``.
+        Tests use this path.
+        """
+        self._ensure_bg_loop()
+        if self._bg_loop is not None:
+            future = asyncio.run_coroutine_threadsafe(coro, self._bg_loop)
+            self._supervisor_future = future
+        else:
+            self._supervisor_task = asyncio.ensure_future(coro)
 
     async def stop(self) -> None:
         """Send ``stop`` (best effort) and tear down the WebSocket.
 
-        Idempotent. Cancellation-safe — if the supervisor is mid-
-        backoff sleep, it exits cleanly.
+        Idempotent. Cancellation-safe. When running under QtAsyncio,
+        the actual teardown is dispatched to the background loop so
+        ``ws.close()`` doesn't hit ``QAsyncioEventLoop.create_connection()``.
         """
         self._active = False
+
+        if self._bg_loop is not None:
+            # Dispatch the teardown to the bg loop and await its
+            # completion from the Qt loop via wrap_future.
+            future = asyncio.run_coroutine_threadsafe(
+                self._do_stop(), self._bg_loop,
+            )
+            try:
+                await asyncio.wrap_future(future)
+            except (concurrent.futures.CancelledError, asyncio.CancelledError):
+                pass
+            except Exception:
+                logger.exception(
+                    "voice-client: stop dispatch to bg loop raised"
+                )
+        else:
+            await self._do_stop()
+
+        self._set_state("disconnected")
+
+    async def _do_stop(self) -> None:
+        """Actual teardown — runs on whichever loop owns the WebSocket
+        (bg loop under QtAsyncio, current loop under standard asyncio).
+        """
         # Best-effort send of `stop` so the audio service can release
         # its mic + Unmute connection before we drop the socket.
         if self._ws is not None:
@@ -182,6 +285,7 @@ class VoiceClient(QObject):
             except (ConnectionClosed, WebSocketException, OSError):
                 pass
 
+        # Cancel the running supervisor (whichever flavour).
         if self._supervisor_task is not None and not self._supervisor_task.done():
             self._supervisor_task.cancel()
             try:
@@ -189,6 +293,9 @@ class VoiceClient(QObject):
             except (asyncio.CancelledError, Exception):
                 pass
             self._supervisor_task = None
+        if self._supervisor_future is not None and not self._supervisor_future.done():
+            self._supervisor_future.cancel()
+            self._supervisor_future = None
 
         if self._ws is not None:
             try:
@@ -196,8 +303,6 @@ class VoiceClient(QObject):
             except Exception:
                 logger.exception("voice-client: WS close raised")
             self._ws = None
-
-        self._set_state("disconnected")
 
     # ------------------------------------------------------------------
     # Internals — supervisor + reconnect
@@ -208,7 +313,7 @@ class VoiceClient(QObject):
         self._agent_id = agent_id
         self._voice_id = voice_id
         self._active = True
-        self._supervisor_task = asyncio.ensure_future(self._supervisor())
+        self._schedule(self._supervisor())
 
     async def _supervisor(self) -> None:
         """Maintain the WebSocket connection across drops.
