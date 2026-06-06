@@ -446,6 +446,43 @@ class TestVuMeter:
 # ===========================================================================
 
 
+class TestVoiceServiceLifecycleCommand:
+    """Regression guard for the subprocess-invocation bug surfaced
+    during 7.6b-2 manual verification — ``python -m agora.cli.main``
+    fails with "No such command 'voice-audio'" because the
+    ``__main__``-loaded module has a different ``cli`` Click group
+    than the regular ``agora.cli.main`` module that
+    ``agora.cli.voice_audio`` registers against.
+    """
+
+    def test_uses_agora_script_when_available(self, monkeypatch):
+        # The lifecycle module imports shutil lazily inside
+        # _build_command, so monkeypatch at the source.
+        import shutil
+        monkeypatch.setattr(shutil, "which", lambda _name: "/fake/agora")
+
+        lifecycle = VoiceServiceLifecycle(host="127.0.0.1", port=8003)
+        cmd = lifecycle._build_command()
+        assert cmd[0] == "/fake/agora"
+        assert "voice-audio" in cmd
+        # And critically: NOT the broken `-m agora.cli.main` form.
+        assert "-m" not in cmd
+
+    def test_falls_back_to_python_c_when_script_missing(self, monkeypatch):
+        import shutil
+        monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+        lifecycle = VoiceServiceLifecycle(host="127.0.0.1", port=8003)
+        cmd = lifecycle._build_command()
+        assert cmd[0].endswith("python") or cmd[0].endswith("python3") or "python" in cmd[0]
+        assert cmd[1] == "-c"
+        # The import-and-call form loads agora.cli.main as a regular
+        # module so side-effect registration works.
+        assert "from agora.cli.main import cli" in cmd[2]
+        assert "voice-audio" in cmd
+        assert "-m" not in cmd
+
+
 class TestVoiceServiceLifecycle:
 
     @pytest.mark.asyncio

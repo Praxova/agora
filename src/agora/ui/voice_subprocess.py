@@ -207,15 +207,34 @@ class VoiceServiceLifecycle:
     def _build_command(self) -> list[str]:
         """The argv for spawning the audio service.
 
-        We invoke ``<python> -m agora.cli.main voice-audio`` rather than
-        the ``agora`` entry-point script so that the running venv's
-        interpreter is used unconditionally — important when the GUI
-        was launched from the venv but the entry-point script isn't on
-        PATH (Linux desktop integration corner case).
+        Prefers the ``agora`` entry-point script when it's on PATH —
+        this is the case in a normal ``pip install -e .`` venv setup.
+
+        Falls back to ``python -c "from agora.cli.main import cli;
+        cli()" …`` when the script isn't found. We can NOT use
+        ``python -m agora.cli.main`` because that loads the module as
+        ``__main__``, while sub-command registration imports
+        ``agora.cli.main`` as a regular module — the two end up with
+        SEPARATE ``cli`` Click groups and the sub-command isn't found.
+        See commit message for the full trace.
         """
+        import shutil
+        agora_script = shutil.which("agora")
+        if agora_script:
+            return [
+                agora_script,
+                "voice-audio",
+                "--host", self._host,
+                "--port", str(self._port),
+            ]
+        # Fallback: import-and-call form using the current interpreter.
+        # This loads agora.cli.main as a regular module, so the
+        # side-effect import at the bottom of main.py registers
+        # voice-audio on the same `cli` group that's then invoked.
         return [
             sys.executable,
-            "-m", "agora.cli.main",
+            "-c",
+            "from agora.cli.main import cli; cli()",
             "voice-audio",
             "--host", self._host,
             "--port", str(self._port),
