@@ -88,6 +88,15 @@ class MainWindow(QMainWindow):
         self._workspace_panels: dict[str, WorkspacePanel] = {}
         self._agent_splitters: dict[str, QSplitter] = {}
         self._workspace_visible: dict[str, bool] = {}  # per-agent visibility
+
+        # Phase 7.6b-2: shared subprocess lifecycle manager for the
+        # audio service. Created here; passed to every ChatWidget so
+        # concurrent OPEN_MIC activations across widgets share one
+        # process. Operator-managed instances (already listening on
+        # port 8003) are detected and left alone.
+        from agora.ui.voice_subprocess import VoiceServiceLifecycle
+        self._voice_lifecycle = VoiceServiceLifecycle()
+
         self._bus_viewer: BusViewer | None = None
         self._triage_review_panel: TriageReviewPanel | None = None
         self._escalation_panel: EscalationPanel | None = None
@@ -835,11 +844,15 @@ class MainWindow(QMainWindow):
         config = self._agents[agent_id]
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        # Chat widget (always present)
+        # Chat widget (always present). Phase 7.6b-2: pass the shared
+        # voice-service lifecycle manager so concurrent OPEN_MIC
+        # activations across chat widgets don't race-spawn multiple
+        # audio service subprocesses.
         chat = ChatWidget(
             agent_id=agent_id,
             config=config,
             orchestrator=self._orchestrator,
+            voice_lifecycle=self._voice_lifecycle,
         )
         chat.workspace_toggled.connect(
             lambda checked, aid=agent_id: self._on_workspace_toggled(aid, checked)
@@ -1737,6 +1750,16 @@ class MainWindow(QMainWindow):
             self._chat_widgets.clear()
 
             await self._orchestrator.release_all()
+
+            # Phase 7.6b-2: terminate the audio service subprocess if
+            # the GUI launched it. Operator-managed instances are left
+            # running (the lifecycle manager tracks this).
+            try:
+                await self._voice_lifecycle.shutdown()
+            except Exception:
+                logger.exception(
+                    "error shutting down voice-audio subprocess"
+                )
         except Exception:
             logger.exception("Error releasing runtimes during shutdown")
 

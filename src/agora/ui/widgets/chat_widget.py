@@ -298,6 +298,7 @@ class ChatWidget(QWidget):
         config: AgentConfig,
         orchestrator: Orchestrator,
         parent: QWidget | None = None,
+        voice_lifecycle=None,
     ):
         super().__init__(parent)
         self._agent_id = agent_id  # Used by MainWindow for panel lookup
@@ -305,6 +306,14 @@ class ChatWidget(QWidget):
         self._orchestrator = orchestrator
         self._runtime = None  # Lazy — created on first send
         self._is_streaming = False
+
+        # Phase 7.6b-2: shared subprocess lifecycle manager for the
+        # audio service. MainWindow passes one instance to every chat
+        # widget so concurrent OPEN_MIC activations share the same
+        # process. None for tests that don't exercise OPEN_MIC.
+        self._voice_lifecycle = voice_lifecycle
+        # Voice client — lazy, created when entering OPEN_MIC.
+        self._voice_client = None
 
         # Pending file attachments (accumulated before send)
         self._pending_attachments: list[Attachment] = []
@@ -412,6 +421,36 @@ class ChatWidget(QWidget):
         # property cleanly; click handler advances the enum directly.
         self._voice_mode_btn.clicked.connect(self._on_voice_mode_clicked)
         header_layout.addWidget(self._voice_mode_btn)
+
+        # Phase 7.6b-2: VU meter + speaking indicator. Both hidden
+        # outside of OPEN_MIC mode; the VU meter is driven by the
+        # voice client's mic_level signal at ~30 Hz, the speaking
+        # label by speaking edges. Tiny status label between them
+        # surfaces the GUI↔audio-service connection state for the
+        # operator (reconnecting attempt counter, etc.).
+        from agora.ui.widgets.vu_meter import VuMeter
+        self._vu_meter = VuMeter(self)
+        self._vu_meter.setVisible(False)
+        header_layout.addWidget(self._vu_meter)
+
+        self._speaking_label = QLabel("🔊 speaking")
+        self._speaking_label.setFont(QFont("Sans", 9))
+        self._speaking_label.setStyleSheet(
+            "color: #10b981; padding: 0 4px;"  # green = matches OPEN_MIC
+        )
+        self._speaking_label.setToolTip(
+            "Agent is producing voice output (TTS active)."
+        )
+        self._speaking_label.setVisible(False)
+        header_layout.addWidget(self._speaking_label)
+
+        self._voice_status_label = QLabel("")
+        self._voice_status_label.setFont(QFont("Sans", 9))
+        self._voice_status_label.setStyleSheet(
+            "color: #9ca3af; padding: 0 4px;"
+        )
+        self._voice_status_label.setVisible(False)
+        header_layout.addWidget(self._voice_status_label)
 
         # Workspace panel toggle (per-agent)
         self._workspace_btn = QPushButton("📂 Workspace")
@@ -1237,29 +1276,57 @@ class ChatWidget(QWidget):
         Phase 7.6b-1: replaces the prior binary TTS toggle. The new
         mode is persisted per-agent immediately; the streaming-request
         wiring reads it on the next send. PTT preserves the Phase 5
-        push-to-talk path verbatim; OPEN_MIC records the preference
-        and flips ``voice_mode=True`` on the runtime call but does
-        NOT yet talk to the audio service — that lands in 7.6b-2.
+        push-to-talk path verbatim.
+
+        Phase 7.6b-2: OPEN_MIC now starts a real audio session via
+        ``VoiceClient`` (audio-service WebSocket on port 8003), with
+        the subprocess lifecycle managed by :attr:`_voice_lifecycle`.
+        Leaving OPEN_MIC sends ``stop`` and tears down the WebSocket.
         """
         from agora.ui.voice_prefs import VoiceMode, set_voice_mode
+        prev = self._voice_mode
         self._voice_mode = self._voice_mode.next()
         set_voice_mode(self._agent_id, self._voice_mode)
         self._apply_voice_mode_to_ui()
+
         # Stop any in-flight Kokoro playback when leaving voice modes.
         if self._voice_mode == VoiceMode.OFF and self._player:
             self._player.stop()
+
+        # Drive the OPEN_MIC ↔ audio-service transition.
+        if self._voice_mode == VoiceMode.OPEN_MIC:
+            asyncio.ensure_future(self._start_voice_session())
+        elif prev == VoiceMode.OPEN_MIC:
+            asyncio.ensure_future(self._stop_voice_session())
+
         logger.info(
             "Voice mode for %s → %s",
             self._agent_id, self._voice_mode.value,
         )
 
     def _apply_voice_mode_to_ui(self) -> None:
-        """Sync the toggle button + PTT-button visibility to the
-        current ``self._voice_mode``. Called once on init after the UI
-        is built, and from :meth:`_on_voice_mode_clicked` on every
-        state change."""
+        """Sync the toggle button + PTT-button visibility + VU meter +
+        speaking label to the current ``self._voice_mode``. Called once
+        on init after the UI is built, and from
+        :meth:`_on_voice_mode_clicked` on every state change."""
         from agora.ui.voice_prefs import VoiceMode
         mode = self._voice_mode
+
+        # Voice-channel widgets (Phase 7.6b-2): VU meter + speaking
+        # label are only meaningful in OPEN_MIC. Status label too.
+        open_mic = (mode == VoiceMode.OPEN_MIC)
+        if hasattr(self, "_vu_meter"):
+            self._vu_meter.setVisible(open_mic)
+            self._vu_meter.set_active(open_mic)
+        if hasattr(self, "_speaking_label"):
+            # Default hidden; only shown when speaking=True arrives.
+            # Resetting on mode change keeps a stale "speaking" badge
+            # from sticking after the user exits OPEN_MIC.
+            self._speaking_label.setVisible(False)
+        if hasattr(self, "_voice_status_label"):
+            self._voice_status_label.setVisible(open_mic)
+            if not open_mic:
+                self._voice_status_label.setText("")
 
         if mode == VoiceMode.OFF:
             self._voice_mode_btn.setText("🔇 Voice")
@@ -1286,18 +1353,150 @@ class ChatWidget(QWidget):
         else:  # VoiceMode.OPEN_MIC
             self._voice_mode_btn.setText("🎤 Open-mic")
             self._voice_mode_btn.setToolTip(
-                "Voice mode: open-mic (Phase 7 — preference recorded; "
-                "live audio routing arrives in 7.6b-2)."
+                "Voice mode: open-mic. Audio routed via the audio "
+                "service on port 8003."
             )
             self._voice_mode_btn.setStyleSheet(
                 "background-color: #10b981; color: white; "
                 "border-radius: 4px;"
             )
             # PTT action button is hidden in open-mic mode — the
-            # audio service will own mic capture once 7.6b-2 wires it.
+            # audio service owns mic capture in this mode.
             if hasattr(self, "_mic_btn"):
                 self._mic_btn.setVisible(False)
                 self._mic_btn.setEnabled(False)
+
+    # -----------------------------------------------------------------
+    # Phase 7.6b-2 — OPEN_MIC voice session lifecycle
+    # -----------------------------------------------------------------
+
+    async def _start_voice_session(self) -> None:
+        """Bring the audio service up + open a control WebSocket.
+
+        Called from :meth:`_on_voice_mode_clicked` when the user
+        switches into OPEN_MIC. Ensures the subprocess is running
+        (via shared lifecycle manager), constructs a fresh
+        :class:`VoiceClient` per session, and wires its signals to
+        this widget's slots.
+        """
+        from agora.ui.voice_client import VoiceClient, default_voice_id
+
+        if self._voice_lifecycle is not None:
+            try:
+                await self._voice_lifecycle.ensure_running()
+            except Exception as exc:
+                logger.exception(
+                    "voice-audio: could not ensure subprocess up"
+                )
+                self._add_tool_indicator(
+                    f"⚠ Could not start voice service: {exc}"
+                )
+                return
+
+        if self._voice_client is None:
+            host = (
+                self._voice_lifecycle.host
+                if self._voice_lifecycle is not None else "127.0.0.1"
+            )
+            port = (
+                self._voice_lifecycle.port
+                if self._voice_lifecycle is not None else 8003
+            )
+            self._voice_client = VoiceClient(
+                service_host=host, service_port=port, parent=self,
+            )
+            self._voice_client.connection_changed.connect(
+                self._on_voice_connection_changed
+            )
+            self._voice_client.mic_level.connect(
+                self._vu_meter.set_level
+            )
+            self._voice_client.speaking.connect(
+                self._on_voice_speaking
+            )
+            self._voice_client.transcript_final.connect(
+                self._on_voice_transcript_final
+            )
+            self._voice_client.error_event.connect(
+                self._on_voice_error
+            )
+
+        self._voice_client.start(self._agent_id, default_voice_id())
+
+    async def _stop_voice_session(self) -> None:
+        """Close the audio-service WebSocket and tear down the client.
+
+        Called from :meth:`_on_voice_mode_clicked` when leaving
+        OPEN_MIC. Idempotent — safe if no client exists yet.
+        """
+        if self._voice_client is None:
+            return
+        try:
+            await self._voice_client.stop()
+        finally:
+            # Reset visual state on the GUI thread.
+            self._speaking_label.setVisible(False)
+            self._voice_status_label.setText("")
+            self._vu_meter.set_active(False)
+
+    # ----- Voice client signal handlers --------------------------------
+
+    def _on_voice_connection_changed(
+        self, state: str, attempt: int,
+    ) -> None:
+        """Surface the GUI↔audio-service connection state in the
+        small status label next to the VU meter. ``superseded`` is
+        handled specially — another chat widget took over, so we
+        revert our own mode to OFF and notify the user inline."""
+        from agora.ui.voice_prefs import VoiceMode, set_voice_mode
+
+        if state == "connecting":
+            self._voice_status_label.setText("⏳ connecting…")
+        elif state == "connected":
+            self._voice_status_label.setText("● connected")
+        elif state == "reconnecting":
+            self._voice_status_label.setText(
+                f"⟳ reconnecting (attempt {attempt})"
+            )
+        elif state == "disconnected":
+            self._voice_status_label.setText("○ disconnected")
+        elif state == "superseded":
+            # Another chat widget activated OPEN_MIC; the audio
+            # service closed our connection with 4001. Revert our
+            # mode to OFF visually + persist.
+            logger.info(
+                "voice session for %s superseded — reverting to OFF",
+                self._agent_id,
+            )
+            self._voice_mode = VoiceMode.OFF
+            set_voice_mode(self._agent_id, self._voice_mode)
+            self._apply_voice_mode_to_ui()
+            self._add_tool_indicator(
+                "🎤 Voice mode handed off to another chat."
+            )
+
+    def _on_voice_speaking(self, value: bool) -> None:
+        """Show or hide the small '🔊 speaking' badge."""
+        self._speaking_label.setVisible(bool(value))
+
+    def _on_voice_transcript_final(self, text: str) -> None:
+        """Render a finalised STT transcript as a user-turn bubble.
+
+        Partial transcripts (``final=false``) are dropped at the
+        :class:`VoiceClient` boundary — they don't reach this slot.
+        Locked decision per 7.6b-2 prompt; 7.7 may revisit if
+        partial-text-rendering proves useful for UX.
+        """
+        text = text.strip()
+        if not text:
+            return
+        self._add_message_bubble("user", text)
+
+    def _on_voice_error(self, code: str, message: str) -> None:
+        """Surface a voice error via the existing tool-indicator
+        mechanism. Connection stays open per protocol §7 — user
+        decides whether to click out of OPEN_MIC."""
+        self._add_tool_indicator(f"⚠ {message}")
 
     def set_workspace_checked(self, checked: bool) -> None:
         """Set workspace button state without emitting the signal."""
@@ -1460,6 +1659,16 @@ class ChatWidget(QWidget):
         if self._tts_client:
             await self._tts_client.__aexit__(None, None, None)
             self._tts_client = None
+
+        # Phase 7.6b-2: tear down the OPEN_MIC WebSocket session if
+        # one is active. The audio-service subprocess itself is
+        # MainWindow's responsibility (shared across all chat widgets).
+        if self._voice_client is not None:
+            try:
+                await self._voice_client.stop()
+            except Exception:
+                logger.exception("error stopping voice client")
+            self._voice_client = None
 
         # Release agent runtime
         if self._runtime is not None:
