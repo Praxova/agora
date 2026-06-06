@@ -132,6 +132,33 @@ class NotificationRouting(BaseModel):
     escalation_urgency: Literal["normal", "digest"] = "normal"
 
 
+class VoiceConfig(BaseModel):
+    """Per-agent voice configuration.
+
+    Phase 7.7b — structured replacement for the legacy ``voice: str``
+    field that used to live directly on :class:`AgentConfig`. See
+    ``docs/phase7_voice_redesign.md`` §10 for the canonical spec.
+
+    Fields:
+      - ``mode``: gates whether the agent participates in voice mode.
+        ``"enabled"`` is the default for migrated agents (the GUI's
+        tri-state mic toggle decides per-session whether voice fires;
+        the YAML field is forward-looking for "this agent never does
+        voice ever" semantics, not yet enforced).
+      - ``default_voice``: Kokoro voice for the Phase 5 PTT auto-read
+        fallback. The legacy ``voice: <string>`` value migrated here.
+      - ``unmute_voice``: Kyutai voice for the Phase 7 open-mic path.
+        :func:`agora.ui.voice_client.default_voice_id` reads this
+        per-agent value when a registry is available.
+      - ``ack_required``: whether ``voice_ack`` is mandatory. Parser-
+        side enforcement; not yet read by the runtime.
+    """
+    mode: Literal["enabled", "disabled"] = "enabled"
+    default_voice: str = "af_heart"
+    unmute_voice: str = "unmute-prod-website/default_voice.wav"
+    ack_required: bool = True
+
+
 class AgentConfig(BaseModel):
     """Full configuration for an agent.
 
@@ -146,7 +173,10 @@ class AgentConfig(BaseModel):
     system_prompt: str                    # Base system prompt (registry gets injected at runtime)
     model: str = "claude-sonnet-4-5-20250929"
     max_tokens: int = 4096
-    voice: str = "af_heart"               # Kokoro TTS voice ID for this agent
+    # Phase 7.7b: VoiceConfig sub-model (was `voice: str` for Phase 5
+    # Kokoro). The §10-canonical four-field block; legacy string YAMLs
+    # raise a clear Pydantic validation error pointing at the new shape.
+    voice: VoiceConfig = Field(default_factory=VoiceConfig)
     max_tool_rounds: int = 30             # Max tool-use loop iterations per message
     runtime_type: str = "messages"        # "messages" (API), "code" (Agent SDK), or "hybrid" (local Ollama)
     working_directory: str = ""           # For code agents: project directory path
@@ -166,7 +196,7 @@ class AgentConfig(BaseModel):
     mcp_servers: list[MCPServerConfig] = Field(default_factory=list)
     provider: ProviderConfigModel | None = None  # V2 provider config (optional for backward compat)
 
-    def get_provider_config(self) -> "ProviderConfig":
+    def get_provider_config(self) -> ProviderConfig:
         """Convert agent config to a provider configuration.
 
         This method provides backward compatibility: agents without a

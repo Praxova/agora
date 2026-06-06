@@ -1421,7 +1421,14 @@ class ChatWidget(QWidget):
                 self._on_voice_error
             )
 
-        self._voice_client.start(self._agent_id, default_voice_id())
+        # Phase 7.7b: pass the agent_id + registry so default_voice_id()
+        # resolves to the per-agent `unmute_voice` from YAML before
+        # falling through to the env-var / hardcoded fallback.
+        voice_id = default_voice_id(
+            agent_id=self._agent_id,
+            registry=self._orchestrator.registry,
+        )
+        self._voice_client.start(self._agent_id, voice_id)
 
     async def _stop_voice_session(self) -> None:
         """Close the audio-service WebSocket and tear down the client.
@@ -1625,8 +1632,10 @@ class ChatWidget(QWidget):
         try:
             await self._ensure_voice_clients()
 
-            # Get voice for this agent (from per-agent config)
-            voice = self._config.voice
+            # Get voice for this agent (from per-agent config).
+            # Phase 7.7b: AgentConfig.voice is now a VoiceConfig
+            # sub-model; the Kokoro voice is .default_voice.
+            voice = self._config.voice.default_voice
 
             wav_bytes = await self._tts_client.synthesize(text, voice=voice)
 

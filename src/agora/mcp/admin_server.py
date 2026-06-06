@@ -55,9 +55,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 import asyncpg
+import yaml
 from mcp.server.fastmcp import FastMCP
 
 # ---------------------------------------------------------------------------
@@ -674,6 +673,7 @@ def _validate_agent_config(data: dict[str, Any]) -> list[str]:
     Returns a list of error strings. Empty = valid.
     """
     from pydantic import ValidationError
+
     from agora.core.models import AgentConfig
 
     errors: list[str] = []
@@ -739,7 +739,11 @@ async def agora_create_agent(
             "hint": "Use agora_update_agent to modify an existing agent.",
         })
 
-    # Build config dict
+    # Build config dict.
+    # Phase 7.7b: AgentConfig.voice is now a VoiceConfig sub-model.
+    # The MCP arg stays a bare string for backwards-compat with
+    # callers; we wrap it into the §10 four-field block here so the
+    # YAML matches what the model expects.
     config_data: dict[str, Any] = {
         "agent_id": agent_id,
         "name": name,
@@ -748,7 +752,12 @@ async def agora_create_agent(
         "can_provide_artifacts": can_provide_artifacts or [],
         "model": model,
         "max_tokens": max_tokens,
-        "voice": voice,
+        "voice": {
+            "mode": "enabled",
+            "default_voice": voice,
+            "unmute_voice": "unmute-prod-website/default_voice.wav",
+            "ack_required": True,
+        },
         "runtime_type": runtime_type,
         "working_directory": working_directory,
         "venv_path": venv_path,
@@ -843,7 +852,20 @@ async def agora_update_agent(
     if can_provide_artifacts is not None:
         existing["can_provide_artifacts"] = can_provide_artifacts
     if voice is not None:
-        existing["voice"] = voice
+        # Phase 7.7b: update only `default_voice` (the Kokoro field
+        # this MCP arg has always controlled), preserving any other
+        # VoiceConfig fields already on disk.
+        current_voice = existing.get("voice")
+        if isinstance(current_voice, dict):
+            current_voice["default_voice"] = voice
+            existing["voice"] = current_voice
+        else:
+            existing["voice"] = {
+                "mode": "enabled",
+                "default_voice": voice,
+                "unmute_voice": "unmute-prod-website/default_voice.wav",
+                "ack_required": True,
+            }
     if mcp_servers is not None:
         existing["mcp_servers"] = mcp_servers
     if max_tool_rounds is not None:

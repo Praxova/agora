@@ -33,7 +33,11 @@ can_provide_artifacts:
 - documentation updates
 model: claude-sonnet-4-6
 max_tokens: 16384
-voice: am_onyx
+voice:
+  mode: enabled
+  default_voice: am_onyx
+  unmute_voice: unmute-prod-website/default_voice.wav
+  ack_required: true
 system_prompt: 'You are the Programmer for the Agora platform — a Linux-native multi-agent
   orchestration platform built by Praxova (Alton Lord). You write production-quality
   code and implement features under the direction of the Agora Engineering Manager.

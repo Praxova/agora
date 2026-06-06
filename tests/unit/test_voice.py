@@ -7,10 +7,9 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
-from agora.voice.tts_client import TTSClient, DEFAULT_VOICE, RECOMMENDED_VOICES
+from agora.voice.audio import AudioPlayer, AudioRecorder, audio_to_wav_bytes
 from agora.voice.stt_client import STTClient
-from agora.voice.audio import audio_to_wav_bytes, AudioRecorder, AudioPlayer
-
+from agora.voice.tts_client import DEFAULT_VOICE, RECOMMENDED_VOICES, TTSClient
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -384,34 +383,38 @@ class TestAgentConfigVoice:
             capabilities=["testing"],
             system_prompt="You are a test agent.",
         )
-        assert config.voice == "af_heart"
+        # Phase 7.7b: AgentConfig.voice is now a VoiceConfig sub-model.
+        # The Kokoro voice lives at .default_voice.
+        assert config.voice.default_voice == "af_heart"
 
     def test_custom_voice(self):
         """Voice can be set to a custom value."""
-        from agora.core.models import AgentConfig
+        from agora.core.models import AgentConfig, VoiceConfig
         config = AgentConfig(
             agent_id="test",
             name="Test",
             description="Test agent",
             capabilities=["testing"],
             system_prompt="You are a test agent.",
-            voice="am_adam",
+            voice=VoiceConfig(default_voice="am_adam"),
         )
-        assert config.voice == "am_adam"
+        assert config.voice.default_voice == "am_adam"
 
     def test_voice_in_serialization(self):
         """Voice field round-trips through dict serialization."""
-        from agora.core.models import AgentConfig
+        from agora.core.models import AgentConfig, VoiceConfig
         config = AgentConfig(
             agent_id="test",
             name="Test",
             description="Test agent",
             capabilities=["testing"],
             system_prompt="You are a test agent.",
-            voice="bm_george",
+            voice=VoiceConfig(default_voice="bm_george"),
         )
         data = config.model_dump()
-        assert data["voice"] == "bm_george"
+        # The voice field now serialises as a dict, not a bare string.
+        assert isinstance(data["voice"], dict)
+        assert data["voice"]["default_voice"] == "bm_george"
 
         restored = AgentConfig(**data)
-        assert restored.voice == "bm_george"
+        assert restored.voice.default_voice == "bm_george"

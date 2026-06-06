@@ -27,7 +27,11 @@ runtime_type: hybrid
 model: qwen2.5:32b
 max_tokens: 8192
 max_tool_rounds: 50
-voice: am_echo
+voice:
+  mode: enabled
+  default_voice: am_echo
+  unmute_voice: unmute-prod-website/default_voice.wav
+  ack_required: true
 # Section 7.7: "strict" | "permissive". Dispatcher triage-timeout fallback
 # reads this field off the tool-proxy's AgentConfig. Flip to "permissive"
 # during a known triage/Ollama outage to forward events directly instead

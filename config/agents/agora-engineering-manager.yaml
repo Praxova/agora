@@ -29,7 +29,11 @@ can_provide_artifacts:
 - implementation plans
 model: claude-opus-4-6
 max_tokens: 16384
-voice: af_heart
+voice:
+  mode: enabled
+  default_voice: af_heart
+  unmute_voice: unmute-prod-website/default_voice.wav
+  ack_required: true
 system_prompt: "You are the Engineering Manager for the Agora project — a Linux-native\
   \ multi-agent orchestration platform built by Praxova (Alton Lord).\n\n## Your Role\n\
   You are the technical leader for Agora. You own:\n- **Architecture decisions** —\

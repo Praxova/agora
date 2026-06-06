@@ -78,13 +78,41 @@ _DEFAULT_VOICE_ENV = "AGORA_DEFAULT_VOICE_ID"
 _DEFAULT_VOICE_FALLBACK = "unmute-prod-website/default_voice.wav"
 
 
-def default_voice_id() -> str:
+def default_voice_id(
+    agent_id: str | None = None,
+    registry: Any | None = None,
+) -> str:
     """The voice ID the GUI sends in ``start`` commands.
 
-    Reads ``AGORA_DEFAULT_VOICE_ID`` from the environment with a
-    fallback to upstream's stock default. Operators can change this
-    without touching the codebase; per-agent picking lands post-Phase 7.
+    Resolution order (Phase 7.7b):
+
+    1. **Per-agent** — when both ``agent_id`` and ``registry`` are
+       supplied, look up the agent's config and return its
+       ``voice.unmute_voice`` field. The §10-canonical per-agent
+       picking path.
+    2. **Env var override** — ``AGORA_DEFAULT_VOICE_ID`` lets an
+       operator switch all agents to a single voice without editing
+       YAML, useful for stack-wide testing.
+    3. **Hardcoded fallback** — upstream Unmute's stock default voice.
+
+    Args:
+        agent_id: Optional agent identifier for per-agent lookup.
+        registry: Optional :class:`agora.core.registry.AgentRegistry`
+            (or any object exposing ``get(agent_id)`` returning an
+            :class:`AgentConfig`). Typed as ``Any`` to avoid a hard
+            import cycle between the GUI and the core registry.
+
+    Returns:
+        A voice ID string the audio service will forward to Unmute
+        in the session.update event.
     """
+    if agent_id and registry is not None:
+        config = registry.get(agent_id)
+        if config is not None:
+            voice = getattr(config, "voice", None)
+            unmute_voice = getattr(voice, "unmute_voice", None)
+            if isinstance(unmute_voice, str) and unmute_voice:
+                return unmute_voice
     return os.environ.get(_DEFAULT_VOICE_ENV) or _DEFAULT_VOICE_FALLBACK
 
 
