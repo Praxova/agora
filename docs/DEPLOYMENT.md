@@ -701,14 +701,18 @@ export HUGGING_FACE_HUB_TOKEN=hf_...   # from your HF account
 #    Bind to 0.0.0.0 so the Unmute container can reach it via
 #    host.docker.internal:host-gateway. Non-loopback bind requires
 #    AGORA_VOICE_SHIM_API_KEY to be set (loopback-safety check); any
-#    string works for single-workstation dev. See §13 cleanup flag in
-#    docs/phase7_voice_redesign.md re: how this key currently does NOT
-#    flow through to Unmute's LLM client (smoke passes; real voice
-#    round-trips will 401 until 7.7 wires it).
+#    string works for single-workstation dev.
+#
+#    Phase 7.7a: the SAME env var is also consumed by docker-compose.unmute.yml
+#    (it's injected into unmute-backend as KYUTAI_LLM_API_KEY so Unmute's
+#    OpenAI client sends it as Bearer on every call to the shim). One
+#    export, both sides authenticate. The compose `:?` gate refuses to
+#    start without it.
 export AGORA_VOICE_SHIM_API_KEY=dev-only-not-real-secret
 agora voice-shim --host 0.0.0.0
 
-# 4. Unmute stack — first run builds the images (~10–20 min)
+# 4. Unmute stack — first run builds the images (~10–20 min).
+#    AGORA_VOICE_SHIM_API_KEY from step 3 must be in this shell.
 docker compose -f docker-compose.unmute.yml up -d
 
 # 5. Verify

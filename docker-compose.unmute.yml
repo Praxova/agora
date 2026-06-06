@@ -185,6 +185,17 @@ services:
       # extra_hosts entry below — required on Linux Docker, see the
       # "Linux gotcha" section of DEPLOYMENT.md.
       KYUTAI_LLM_URL: ${AGORA_SHIM_URL:-http://host.docker.internal:8002}
+      # Phase 7.7a — auth gap closure. Upstream Unmute reads
+      # KYUTAI_LLM_API_KEY from env and passes it to its OpenAI
+      # AsyncOpenAI client (unmute/llm/llm_utils.py:103-107). The SDK
+      # sends it as `Authorization: Bearer <key>` on every call AND on
+      # the startup /v1/models health probe (main_websocket.py:171).
+      # Reusing the shim's API key (same env var operators already set
+      # for AGORA_VOICE_SHIM_API_KEY) closes the §13 auth gap: one
+      # shared secret, both sides validate. `:?` form refuses to start
+      # without the var so a misconfigured operator gets a clear error
+      # at `docker compose up` rather than a 401 at runtime.
+      KYUTAI_LLM_API_KEY: ${AGORA_VOICE_SHIM_API_KEY:?AGORA_VOICE_SHIM_API_KEY must be set so Unmute can authenticate to the shim (Phase 7.7a)}
     ports:
       # Unmute's backend listens on container port 80 (per upstream's
       # traefik label `loadbalancer.server.port=80`). Upstream hides

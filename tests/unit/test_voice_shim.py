@@ -410,6 +410,70 @@ class TestStartupValidator:
 
 
 # ---------------------------------------------------------------------------
+# Phase 7.7a — auth gap closure regression guard
+#
+# The compose overlay must declare KYUTAI_LLM_API_KEY on the
+# unmute-backend service, sourcing it from AGORA_VOICE_SHIM_API_KEY.
+# This is the load-bearing closure of the §13 auth-gap flag — a
+# future refactor that quietly drops the line would silently
+# re-introduce the 401 problem from 7.6b-2.
+# ---------------------------------------------------------------------------
+
+
+class TestComposeAuthWiring:
+
+    def _compose_path(self) -> str:
+        from pathlib import Path
+        # tests/unit/test_voice_shim.py → tests/unit → tests → repo root
+        return str(
+            Path(__file__).resolve().parents[2]
+            / "docker-compose.unmute.yml"
+        )
+
+    def test_compose_declares_kyutai_llm_api_key_on_backend(self):
+        """The unmute-backend service must declare KYUTAI_LLM_API_KEY
+        in its environment block. Upstream Unmute reads this var and
+        passes it to its OpenAI client (unmute/llm/llm_utils.py); the
+        SDK then sends it as Bearer to the shim. Without this, the
+        shim's `verify_request_auth` 401s every real LLM call.
+
+        Regression guard for Phase 7.7a — closure of the §13
+        auth-gap flag.
+        """
+        with open(self._compose_path()) as f:
+            compose = f.read()
+        assert "KYUTAI_LLM_API_KEY" in compose, (
+            "docker-compose.unmute.yml must declare KYUTAI_LLM_API_KEY "
+            "on the unmute-backend service so Unmute can authenticate "
+            "to the shim (Phase 7.7a §13 closure)."
+        )
+
+    def test_compose_sources_kyutai_llm_api_key_from_shim_key(self):
+        """The key on the unmute-backend side must be the SAME var
+        the shim reads on its side — one secret, both endpoints
+        authenticate. Verify by string-matching that the
+        KYUTAI_LLM_API_KEY value is sourced from
+        AGORA_VOICE_SHIM_API_KEY in the compose file."""
+        with open(self._compose_path()) as f:
+            compose = f.read()
+        # Match against the substitution pattern; tolerate the `:?…`
+        # required-form syntax.
+        assert "KYUTAI_LLM_API_KEY:" in compose
+        # Find the line with KYUTAI_LLM_API_KEY: and verify it
+        # references AGORA_VOICE_SHIM_API_KEY.
+        for line in compose.splitlines():
+            if line.strip().startswith("KYUTAI_LLM_API_KEY:"):
+                assert "AGORA_VOICE_SHIM_API_KEY" in line, (
+                    f"Expected KYUTAI_LLM_API_KEY to source from "
+                    f"AGORA_VOICE_SHIM_API_KEY; got: {line!r}"
+                )
+                return
+        raise AssertionError(
+            "KYUTAI_LLM_API_KEY line not found in compose file"
+        )
+
+
+# ---------------------------------------------------------------------------
 # Phase 7.4b — voice-mode translation + cancellation
 # ---------------------------------------------------------------------------
 
