@@ -75,6 +75,13 @@ class Session:
     _lock: asyncio.Lock = field(
         default_factory=asyncio.Lock, init=False, repr=False,
     )
+    # Phase 7.7c: audio pump task — drains AudioIO.input_queue into
+    # UnmuteClient.send_audio. Created in handle_start after Unmute
+    # connect; cancelled in _stop_inner before tearing down the
+    # client. None when no session is active.
+    _pump_task: asyncio.Task[None] | None = field(
+        default=None, init=False, repr=False,
+    )
 
     # ------------------------------------------------------------------
     # Snapshot for the control server's "initial status on connect"
@@ -164,6 +171,14 @@ class Session:
             ok = await self._unmute.connect(agent_id, voice_id)
             if ok:
                 self._connection = "connected"
+                # Phase 7.7c: start the audio pump — drains
+                # AudioIO.input_queue into UnmuteClient.send_audio so
+                # mic PCM actually reaches the backend. Deferred from
+                # 7.6a-2; needed for E2E round-trip.
+                self._pump_task = asyncio.create_task(
+                    self._audio_pump_loop(),
+                    name=f"voice-audio-pump-{agent_id}",
+                )
             else:
                 # connect() already emitted the disconnected status +
                 # unmute_unreachable error. Clean up local state.
@@ -209,6 +224,16 @@ class Session:
 
     async def _stop_inner(self) -> None:
         """Tear down the current session. Caller holds ``self._lock``."""
+        # Phase 7.7c: stop the pump BEFORE closing Unmute so the pump
+        # doesn't try to send into a closing socket.
+        if self._pump_task is not None and not self._pump_task.done():
+            self._pump_task.cancel()
+            try:
+                await self._pump_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._pump_task = None
+
         if self._unmute is not None:
             await self._unmute.close()
             self._unmute = None
@@ -220,3 +245,98 @@ class Session:
         self._voice_id = ""
         self._connection = "disconnected"
         await self.emit_event(StatusEvent(connection="disconnected"))
+
+    # ------------------------------------------------------------------
+    # Audio pump — Phase 7.7c (deferred from 7.6a-2)
+    # ------------------------------------------------------------------
+
+    async def _audio_pump_loop(self) -> None:
+        """Drain ``AudioIO.input_queue`` into ``UnmuteClient.send_audio``.
+
+        Runs on the session's asyncio loop. The audio queue itself is
+        a ``queue.Queue`` (thread-safe; populated by PortAudio
+        callbacks on PortAudio threads OR by the E2E test directly),
+        so we use ``run_in_executor`` for the blocking get with a
+        short timeout. Cancellation propagates cleanly.
+        """
+        loop = asyncio.get_running_loop()
+        # Short-ish timeout so cancellation lands within ~100 ms.
+        timeout = 0.1
+        try:
+            while True:
+                chunk = await loop.run_in_executor(
+                    None,
+                    self.audio_io.get_input_chunk,
+                    timeout,
+                )
+                if chunk is None:
+                    # Empty tick — loop and try again. Cancellation
+                    # checked on the next executor call.
+                    continue
+                if self._unmute is None:
+                    return
+                await self._unmute.send_audio(chunk)
+        except asyncio.CancelledError:
+            logger.debug("voice-audio: audio pump cancelled")
+            raise
+        except Exception:
+            logger.exception("voice-audio: audio pump crashed")
+
+
+# ---------------------------------------------------------------------------
+# Phase 7.7c — PCM replayer for `--inject-pcm` CLI flag and E2E tests
+# ---------------------------------------------------------------------------
+
+
+# Block size in BYTES (BLOCK_FRAMES × 2 for int16).
+_REPLAY_BLOCK_BYTES = 800 * 2
+
+# Cadence — match the real microphone block rate so timing-sensitive
+# code sees plausible inter-frame spacing.
+_REPLAY_BLOCK_INTERVAL_S = 800 / 24_000  # ≈ 33.3 ms
+
+
+def attach_pcm_replayer(server: Any, pcm: bytes) -> None:
+    """Arm a one-shot PCM replayer on an already-running ControlServer.
+
+    The replayer triggers when the first ``start`` command arrives.
+    On trigger, it schedules a background task that pushes the WAV
+    into :class:`AudioIO`'s input queue at the natural block cadence
+    so the existing audio pump (and any timing-sensitive consumers)
+    sees the same shape they'd see from a live mic.
+
+    The replayer is one-shot: subsequent ``start`` commands re-use
+    the live mic path (if any). For multi-turn replay, wrap a fresh
+    ``attach_pcm_replayer`` call around each session start.
+    """
+    session = server._session
+
+    async def _replay() -> None:
+        await asyncio.sleep(_REPLAY_BLOCK_INTERVAL_S)  # let pump arm
+        pos = 0
+        while pos < len(pcm):
+            chunk = pcm[pos:pos + _REPLAY_BLOCK_BYTES]
+            pos += _REPLAY_BLOCK_BYTES
+            try:
+                session.audio_io._input_queue.put_nowait(chunk)
+            except Exception:
+                logger.exception("voice-audio: replay put_nowait failed")
+                return
+            await asyncio.sleep(_REPLAY_BLOCK_INTERVAL_S)
+        logger.info(
+            "voice-audio: PCM replay complete (%d bytes pushed)",
+            pos,
+        )
+
+    armed = {"done": False}
+    original_handle_start = session.handle_start
+
+    async def hooked_handle_start(
+        agent_id: str, voice_id: str,
+    ) -> None:
+        await original_handle_start(agent_id, voice_id)
+        if not armed["done"] and session.active:
+            armed["done"] = True
+            asyncio.create_task(_replay(), name="voice-audio-pcm-replay")
+
+    session.handle_start = hooked_handle_start  # type: ignore[method-assign]

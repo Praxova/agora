@@ -1457,16 +1457,25 @@ class ChatWidget(QWidget):
         revert our own mode to OFF and notify the user inline."""
         from agora.ui.voice_prefs import VoiceMode, set_voice_mode
 
+        # Phase 7.7c polish — tint the status label green when actually
+        # connected (was grey-on-everything; hard to tell "connected"
+        # from any other state at a glance). Other states stay grey.
+        grey_style = "color: #9ca3af; padding: 0 4px;"
+        green_style = "color: #10b981; padding: 0 4px;"
         if state == "connecting":
             self._voice_status_label.setText("⏳ connecting…")
+            self._voice_status_label.setStyleSheet(grey_style)
         elif state == "connected":
             self._voice_status_label.setText("● connected")
+            self._voice_status_label.setStyleSheet(green_style)
         elif state == "reconnecting":
             self._voice_status_label.setText(
                 f"⟳ reconnecting (attempt {attempt})"
             )
+            self._voice_status_label.setStyleSheet(grey_style)
         elif state == "disconnected":
             self._voice_status_label.setText("○ disconnected")
+            self._voice_status_label.setStyleSheet(grey_style)
         elif state == "superseded":
             # Another chat widget activated OPEN_MIC; the audio
             # service closed our connection with 4001. Revert our

@@ -684,6 +684,28 @@ None. Voice mode is a runtime flag, not a persisted attribute. Conversation hist
 
 The work decomposes into seven sub-phases. Each is sized for a single Claude Code session (1–3 hours of focused implementation work). They proceed in order, except where parallelization is explicitly noted.
 
+### Phase 7 status (as of 2026-06-07)
+
+| Sub-phase | Status | Closing commit |
+|-----------|--------|----------------|
+| 7.1 — Voice tag parser | ✅ Done | `06ae025` |
+| 7.2 — System prompt | ✅ Done | `14ff2ce` |
+| 7.3a — Runtime per-request voice_mode | ✅ Done | `1e47548` |
+| 7.3b — Chat widget event consumer | ✅ Done | `1a1a7e0` |
+| 7.4a — Shim scaffolding + non-voice | ✅ Done | `7f3c671` |
+| 7.4b — Voice translation + cancellation | ✅ Done | `86c2518` |
+| 7.5 — Unmute Docker stack | ✅ Done | `4c8fca5` + `c838688` |
+| 7.6 — Protocol spec + sub-prompts | ✅ Done | `a1e8df7` |
+| 7.6a-1 — Audio service scaffolding | ✅ Done | `8c78cc2` |
+| 7.6a-2 — Audio service hardening | ✅ Done | `8ee232e` |
+| 7.6b-1 — GUI control surface | ✅ Done | `2b2bb8f` |
+| 7.6b-2 — GUI ↔ audio integration | ✅ Done | `c206cde` + fixes |
+| 7.7a — Shim ↔ Unmute auth gap closure | ✅ Done | `75cfc90` |
+| 7.7b — Per-agent voice YAML hygiene | ✅ Done | `7a5fb68` |
+| 7.7c — E2E + measurements + tuning + polish | ✅ Done | _(this commit)_ |
+
+**Phase 7 is closed.** The voice redesign ships.
+
 ### 7.1 — Voice Tag Parser Refactor
 
 **Goal:** Replace `parse_voice_summary` with a streaming-capable parser that handles three tags.

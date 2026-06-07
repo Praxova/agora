@@ -440,6 +440,21 @@ class TestVuMeter:
         m.set_level(float("inf"))
         assert m.level == 0.4
 
+    def test_active_zero_paints_baseline_without_crash(self, _qapp):
+        """Phase 7.7c polish — the empty-but-active state paints a
+        faint baseline so the meter reads as live-but-quiet rather
+        than dead. Regression guard for the paint path."""
+        from PySide6.QtGui import QPaintEvent
+        from PySide6.QtCore import QRect
+        m = VuMeter()
+        m.set_active(True)
+        m.set_level(0.0)
+        # Trigger a paint manually — must not raise.
+        event = QPaintEvent(QRect(0, 0, m.width(), m.height()))
+        m.paintEvent(event)
+        assert m.level == 0.0
+        assert m.active is True
+
 
 # ===========================================================================
 # VoiceServiceLifecycle

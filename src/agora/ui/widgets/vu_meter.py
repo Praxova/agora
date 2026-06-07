@@ -145,3 +145,15 @@ class VuMeter(QWidget):
 
             painter.setBrush(QBrush(colour))
             painter.drawRect(fill_rect)
+        else:
+            # Phase 7.7c polish — faint baseline so "live but quiet"
+            # reads differently from "off." Two-pixel vertical strip
+            # at the left edge in the inactive grey so the operator
+            # can see the meter is alive and waiting for signal.
+            baseline = QRectF(
+                2, (self.height() - 2) / 2.0,
+                self.width() - 4, 1,
+            )
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(_INACTIVE_COLOR))
+            painter.drawRect(baseline)

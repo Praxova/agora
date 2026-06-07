@@ -102,6 +102,13 @@ class AudioIO:
     sample_rate: int = SAMPLE_RATE_HZ
     channels: int = CHANNELS
 
+    # Phase 7.7c — test/CI flag. When True, ``start()`` skips opening
+    # real PortAudio streams (no sounddevice import attempted). Queues
+    # still exist; the input queue can be populated externally (the
+    # E2E test injects PCM directly), and the output queue's contents
+    # are silently discarded.
+    headless: bool = False
+
     _input_queue: queue.Queue[bytes] = field(
         default_factory=lambda: queue.Queue(maxsize=_INPUT_QUEUE_MAX),
         init=False, repr=False,
@@ -125,10 +132,25 @@ class AudioIO:
     # ------------------------------------------------------------------
 
     def start(self) -> None:
-        """Open the input and output streams. Idempotent."""
+        """Open the input and output streams. Idempotent.
+
+        Phase 7.7c: in :attr:`headless` mode (test/CI), skip opening
+        real PortAudio streams entirely. The queues remain available
+        for external injection (the E2E test populates the input
+        queue directly).
+        """
         with self._start_lock:
             if self._started:
                 return
+
+            if self.headless:
+                self._started = True
+                logger.info(
+                    "voice-audio: streams started (HEADLESS — "
+                    "PortAudio bypassed; queues remain populatable)"
+                )
+                return
+
             sd = _lazy_import_sounddevice()
 
             self._input_stream = sd.InputStream(
@@ -273,3 +295,71 @@ class AudioIO:
                 outdata[arr.size:] = 0
         except queue.Empty:
             outdata.fill(0)
+
+
+# ---------------------------------------------------------------------------
+# Phase 7.7c — WAV loader for test PCM injection
+# ---------------------------------------------------------------------------
+
+
+def load_pcm_for_injection(wav_path: str) -> bytes:
+    """Load a WAV file and resample to 24 kHz mono int16 raw bytes.
+
+    Used by the ``--inject-pcm`` CLI flag and the E2E test fixture
+    loader. Handles common consumer-recording formats (44.1 kHz
+    stereo 16-bit, 48 kHz stereo, mono variants) by:
+
+    1. Reading the WAV header to detect sample rate + channels.
+    2. Downmixing to mono if necessary (channel-axis mean).
+    3. Resampling to :data:`SAMPLE_RATE_HZ` (24 kHz) via
+       ``scipy.signal.resample_poly`` — clean polyphase resampling.
+    4. Re-casting to int16 and returning the raw PCM bytes.
+
+    Args:
+        wav_path: Path to the input WAV file.
+
+    Returns:
+        Raw PCM bytes in 24 kHz mono int16 — what the audio service
+        and Unmute expect on the wire.
+    """
+    import wave
+
+    from scipy.signal import resample_poly  # type: ignore[import-untyped]
+
+    with wave.open(wav_path, "rb") as wf:
+        n_channels = wf.getnchannels()
+        sample_rate = wf.getframerate()
+        sample_width = wf.getsampwidth()
+        n_frames = wf.getnframes()
+        raw = wf.readframes(n_frames)
+
+    if sample_width != 2:
+        raise ValueError(
+            f"voice-audio: --inject-pcm expects 16-bit PCM; got "
+            f"{sample_width * 8}-bit (file={wav_path})"
+        )
+
+    samples = np.frombuffer(raw, dtype=np.int16)
+
+    if n_channels > 1:
+        samples = samples.reshape(-1, n_channels)
+        # Downmix to mono via mean — safer than picking channel 0.
+        mono = samples.mean(axis=1).astype(np.int16)
+    else:
+        mono = samples
+
+    if sample_rate != SAMPLE_RATE_HZ:
+        # Polyphase resample preserves shape better than simple
+        # decimation; up/down factors must be ints, so we use a
+        # GCD-reduced fraction.
+        from math import gcd
+        common = gcd(sample_rate, SAMPLE_RATE_HZ)
+        up = SAMPLE_RATE_HZ // common
+        down = sample_rate // common
+        resampled = resample_poly(mono.astype(np.float32), up, down)
+        # Clip to int16 range, then cast.
+        resampled = np.clip(resampled, -32768, 32767).astype(np.int16)
+    else:
+        resampled = mono
+
+    return resampled.tobytes()

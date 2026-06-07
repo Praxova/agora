@@ -78,12 +78,22 @@ def _parse_device(value: str | None) -> int | str | None:
     help="Output device index (int) or substring of device name. "
     "Defaults to the system default output.",
 )
+@click.option(
+    "--inject-pcm",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False),
+    help="Phase 7.7c — test-injection mode. When set, bypass the real "
+    "microphone and replay the given WAV file (resampled to 24 kHz "
+    "mono int16) into the audio pipeline. Intended for offline E2E "
+    "smoke; production paths use the real mic.",
+)
 def voice_audio(
     host: str,
     port: int,
     unmute_url: str,
     input_device: str | None,
     output_device: str | None,
+    inject_pcm: str | None,
 ) -> None:
     """Run the audio I/O service.
 
@@ -109,6 +119,7 @@ def voice_audio(
         unmute_url=unmute_url,
         input_device=_parse_device(input_device),
         output_device=_parse_device(output_device),
+        inject_pcm=inject_pcm,
     ))
 
 
@@ -119,6 +130,7 @@ async def _run(
     unmute_url: str,
     input_device: int | str | None,
     output_device: int | str | None,
+    inject_pcm: str | None = None,
 ) -> None:
     """Async entry point — set up signal handlers and run the service
     until SIGINT / SIGTERM."""
@@ -139,6 +151,17 @@ async def _run(
         unmute_url=unmute_url,
         input_device=input_device,
         output_device=output_device,
-    ):
+    ) as server:
+        if inject_pcm is not None:
+            # Test-injection mode: pre-load + resample the WAV, then
+            # arm a one-shot replay that fires on first `start` command.
+            from agora.voice_audio.audio_io import load_pcm_for_injection
+            from agora.voice_audio.session import attach_pcm_replayer
+            pcm = load_pcm_for_injection(inject_pcm)
+            click.echo(
+                f"voice-audio: inject-pcm armed ({len(pcm)} bytes "
+                "of 24kHz mono int16); will replay on first `start`."
+            )
+            attach_pcm_replayer(server, pcm)
         await stop_event.wait()
     click.echo("voice-audio: clean shutdown complete")
