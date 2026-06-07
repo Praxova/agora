@@ -702,7 +702,7 @@ The work decomposes into seven sub-phases. Each is sized for a single Claude Cod
 | 7.6b-2 — GUI ↔ audio integration | ✅ Done | `c206cde` + fixes |
 | 7.7a — Shim ↔ Unmute auth gap closure | ✅ Done | `75cfc90` |
 | 7.7b — Per-agent voice YAML hygiene | ✅ Done | `7a5fb68` |
-| 7.7c — E2E + measurements + tuning + polish | ✅ Done | _(this commit)_ |
+| 7.7c — E2E + measurements + tuning + polish | ✅ Done | `dd1f654` |
 
 **Phase 7 is closed.** The voice redesign ships.
 
