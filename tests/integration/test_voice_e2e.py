@@ -284,6 +284,23 @@ class TestVoiceE2E:
                             if speaking_false_at is not None:
                                 break
                             continue
+                        except websockets.exceptions.ConnectionClosed as exc:
+                            # The control server closed our WS mid-
+                            # stream. That happens when something in
+                            # `_handle_client` raised — and the server
+                            # loop silently logs Exception. Dump what
+                            # we have so the failure is actionable
+                            # instead of cryptic.
+                            close_code = getattr(exc, "code", None)
+                            if close_code is None and hasattr(exc, "rcvd"):
+                                close_code = getattr(exc.rcvd, "code", None)
+                            pytest.fail(
+                                "control WebSocket closed mid-stream "
+                                f"(close_code={close_code}). Server-side "
+                                "handler raised silently. Re-run with "
+                                "`--log-cli-level=DEBUG -s` to see the "
+                                f"traceback. Events seen: {events}"
+                            )
                         event = json.loads(msg)
                         events.append(event)
                         now = time.monotonic()

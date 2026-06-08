@@ -127,8 +127,18 @@ class ControlServer:
                 await self._dispatch_frame(ws, raw)
         except websockets.exceptions.ConnectionClosed:
             pass
-        except Exception:
+        except Exception as exc:
+            # Phase 7.7c: keep logging for the operator, AND surface
+            # the error to the client before the WS closes so tests
+            # see something more useful than "closed cleanly."
             logger.exception("voice-audio: client read loop crashed")
+            try:
+                await self._send(ws, ErrorEvent(
+                    code="internal_error",
+                    message=f"server read loop crashed: {exc}",
+                ))
+            except Exception:
+                pass
         finally:
             async with self._ws_lock:
                 if self._active_ws is ws:
