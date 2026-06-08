@@ -19,7 +19,7 @@ test-quick:
 # on incompatible hooks (cf. `pyproject.toml` addopts).
 test-integration:
 	cd /home/alton/projects/agora && \
-		.venv/bin/python -m pytest tests/integration -m integration -v
+		.venv/bin/python -m pytest tests/integration -m integration -v $(ARGS)
 
 voice-compliance:
 	cd /home/alton/projects/agora && .venv/bin/python scripts/voice_compliance.py
