@@ -196,7 +196,43 @@ class UnmuteClient:
             )
             return False
 
-        await self._send_session_update()
+        # Phase 7.7c — catch ConnectionClosed during the initial
+        # session.update send. Unmute can crash mid-handshake with
+        # code 1011 + a generic "internal server error" message
+        # (auth issue, missing voice, GPU exhaustion, etc.); without
+        # this catch the exception propagates up through handle_start
+        # → dispatch → the control WS's read loop, taking the GUI
+        # connection down with no actionable signal.
+        try:
+            await self._send_session_update()
+        except (ConnectionClosed, WebSocketException) as exc:
+            close_code = getattr(exc, "code", None)
+            if close_code is None and hasattr(exc, "rcvd"):
+                close_code = getattr(exc.rcvd, "code", None)
+            close_reason = getattr(exc, "reason", "")
+            if not close_reason and hasattr(exc, "rcvd"):
+                close_reason = getattr(exc.rcvd, "reason", "") or ""
+            logger.warning(
+                "voice-audio: Unmute closed during session.update "
+                "(code=%s reason=%s)", close_code, close_reason,
+            )
+            self._connection_state = "disconnected"
+            await self._emit(StatusEvent(
+                connection="disconnected",
+                agent_id=agent_id,
+                voice_id=voice_id,
+            ))
+            await self._emit_error(
+                "unmute_unreachable",
+                f"Unmute closed the WebSocket during session.update "
+                f"(code={close_code} reason={close_reason!r}). "
+                "Common causes: shim unreachable from container, "
+                "KYUTAI_LLM_API_KEY mismatch, unknown voice_id, "
+                "or GPU exhaustion. Check `docker compose logs "
+                "unmute-backend`.",
+            )
+            return False
+
         self._connection_state = "connected"
         await self._emit(StatusEvent(
             connection="connected",
