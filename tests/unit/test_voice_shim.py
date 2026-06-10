@@ -68,6 +68,12 @@ def _build_mock_app(
     registry.get = MagicMock(
         side_effect=lambda mid: _agent(mid) if mid in agent_ids else None,
     )
+    # Phase 7.7c — `/v1/models` reads via list_agents(). Stub it from
+    # the same id source so tests that exercise the new endpoint pick
+    # up the agent_ids list without each test rebuilding the mock.
+    registry.list_agents = MagicMock(
+        return_value=[_agent(aid) for aid in agent_ids],
+    )
 
     async def _gen():
         for ch in chunks:
@@ -310,6 +316,52 @@ class TestVoiceModeForwarding:
 # ---------------------------------------------------------------------------
 # Per-request auth
 # ---------------------------------------------------------------------------
+
+
+class TestListModels:
+    """Phase 7.7c — OpenAI-compatible `GET /v1/models` endpoint.
+
+    Added because Unmute's Chatbot.__init__ calls openai.models.list()
+    during construction; without this endpoint Unmute crashes its
+    realtime WS handler at startup with a 404 from the OpenAI SDK.
+    """
+
+    def test_returns_openai_shaped_list_of_registered_agents(self):
+        app, _ = _build_mock_app(agent_ids=["agent-a", "agent-b"])
+        with TestClient(app) as client:
+            resp = client.get("/v1/models")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["object"] == "list"
+        ids = {m["id"] for m in body["data"]}
+        assert ids == {"agent-a", "agent-b"}
+        for m in body["data"]:
+            assert m["object"] == "model"
+            assert m["owned_by"] == "agora"
+
+    def test_empty_registry_returns_empty_list(self):
+        app, _ = _build_mock_app(agent_ids=[])
+        # _build_mock_app drives `registry.get` per id but
+        # `list_agents` needs to return empty too.
+        app.state.registry.list_agents = MagicMock(return_value=[])
+        with TestClient(app) as client:
+            resp = client.get("/v1/models")
+        assert resp.status_code == 200
+        assert resp.json() == {"object": "list", "data": []}
+
+    def test_models_endpoint_under_per_request_auth(self, monkeypatch):
+        monkeypatch.setenv(API_KEY_ENV_VAR, "super-secret")
+        app, _ = _build_mock_app(agent_ids=["agent-a"])
+        with TestClient(app) as client:
+            # No bearer → 401.
+            resp = client.get("/v1/models")
+            assert resp.status_code == 401
+            # With bearer → 200.
+            resp = client.get(
+                "/v1/models",
+                headers={"Authorization": "Bearer super-secret"},
+            )
+            assert resp.status_code == 200
 
 
 class TestPerRequestAuth:

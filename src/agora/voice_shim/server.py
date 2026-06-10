@@ -154,6 +154,46 @@ def _attach_routes(app: FastAPI) -> None:
     async def chat_completions(request: Request) -> Any:
         return await _handle_chat_completion(request)
 
+    @app.get(
+        "/v1/models",
+        dependencies=[Depends(verify_request_auth)],
+    )
+    async def list_models(request: Request) -> dict[str, Any]:
+        """OpenAI-compatible model list. Each registered Agora agent
+        appears as a separate "model" id (matches the
+        ``model: <agent_id>`` convention used by
+        ``POST /v1/chat/completions``).
+
+        Phase 7.7c — added because Unmute's ``Chatbot.__init__`` calls
+        ``openai.models.list()`` during construction to autoselect a
+        model name; without this endpoint Unmute crashes its realtime
+        WebSocket handler at startup with a 404 from the OpenAI SDK.
+
+        Auth follows the same rule as /v1/chat/completions: when the
+        API key env var is set, a valid Bearer is required. When
+        loopback-bound without the env var, all requests are
+        accepted.
+        """
+        registry: AgentRegistry = request.app.state.registry
+        # Registry exposes a synchronous list of registered AgentConfigs.
+        agents = registry.list_agents()
+        return {
+            "object": "list",
+            "data": [
+                {
+                    "id": a.agent_id,
+                    "object": "model",
+                    # Created timestamp — fixed value because the
+                    # registry doesn't track per-agent creation time
+                    # and the OpenAI SDK doesn't care about the value
+                    # beyond it being an int.
+                    "created": 0,
+                    "owned_by": "agora",
+                }
+                for a in agents
+            ],
+        }
+
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
         # Unauthenticated liveness probe. Used by Phase 7.5's
