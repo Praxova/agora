@@ -122,15 +122,43 @@ class ControlServer:
             return
 
         # Read loop.
+        import sys
         try:
+            print(
+                "[voice-audio DEBUG] entering read loop",
+                file=sys.stderr, flush=True,
+            )
             async for raw in ws:
+                print(
+                    f"[voice-audio DEBUG] dispatching frame: {raw[:120]!r}",
+                    file=sys.stderr, flush=True,
+                )
                 await self._dispatch_frame(ws, raw)
-        except websockets.exceptions.ConnectionClosed:
-            pass
+                print(
+                    "[voice-audio DEBUG] dispatch returned cleanly; "
+                    "waiting for next frame",
+                    file=sys.stderr, flush=True,
+                )
+            print(
+                "[voice-audio DEBUG] read loop exited cleanly (ws closed by client?)",
+                file=sys.stderr, flush=True,
+            )
+        except websockets.exceptions.ConnectionClosed as cc:
+            print(
+                f"[voice-audio DEBUG] read loop saw ConnectionClosed: "
+                f"code={getattr(cc, 'code', '?')} "
+                f"reason={getattr(cc, 'reason', '?')}",
+                file=sys.stderr, flush=True,
+            )
         except Exception as exc:
-            # Phase 7.7c: keep logging for the operator, AND surface
-            # the error to the client before the WS closes so tests
-            # see something more useful than "closed cleanly."
+            print(
+                f"[voice-audio DEBUG] read loop EXCEPTION: "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr, flush=True,
+            )
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+            sys.stderr.flush()
             logger.exception("voice-audio: client read loop crashed")
             try:
                 await self._send(ws, ErrorEvent(
