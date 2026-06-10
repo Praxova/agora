@@ -70,6 +70,38 @@ To replace `_(not yet measured)_` with real numbers: run
 copy `ttfa_s` / `tts_s` out of
 `tests/integration/reports/voice_e2e_latency.json`.
 
+### TTS measurement is best-effort
+
+`speaking_false_at` is **not** a hard assertion. The shim calls real
+Anthropic out-of-process (see the test module's docstring warning),
+so when the configured voice agent — pinned via `KYUTAI_LLM_MODEL`
+in `docker-compose.unmute.yml` — returns a long response, Kyutai's
+TTS naturally exceeds the 60 s test budget without the audio path
+being broken. The report records `speaking_false_within_budget:
+true|false`; when false, the `tts_s` field is absent.
+
+**To bound TTS within budget for measurement runs:** register a
+brief test agent in the production DB, e.g. an agent with
+`system_prompt: "Reply in one short sentence."` named
+`voice-e2e-brief`, then override Unmute's pinned model:
+
+```bash
+# In your shell before `docker compose up unmute-backend`:
+export AGORA_DEFAULT_AGENT_ID=voice-e2e-brief
+make voice-stack-up    # or: docker compose up -d
+```
+
+The compose's `KYUTAI_LLM_MODEL: ${AGORA_DEFAULT_AGENT_ID:-agora-engineering-manager}`
+will pick up the override. Restore the original agent before
+returning the stack to user-facing operation.
+
+**Observed example.** First run against the live stack on the RTX
+5080 + the default `agora-engineering-manager` agent: LLM streamed
+578 words over 31 seconds, TTS continued rendering past the 60 s
+deadline. `speaking_false_at` did not arrive within budget; TTFA
+was captured normally. Bounded test runs against a brief agent are
+the right path to a stable `tts_s` figure.
+
 ---
 
 ## Voice-tag compliance table
