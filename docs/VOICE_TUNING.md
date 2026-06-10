@@ -177,6 +177,12 @@ which remain open:
 
 ### Open after Phase 7
 
+- **E2E test hits real Anthropic.** The MockProvider injection in `tests/integration/test_voice_e2e.py` targets the test's in-process orchestrator, but Unmute calls the OUT-OF-PROCESS shim with its own real orchestrator. Net effect: each E2E run fires a real LLM call (~few cents per execution). Hermetic alternatives require shim-side test-mode support or an in-process replacement shim on port 8002. Out of scope for Phase 7; acceptable trade-off for occasional latency verification.
+
+- **Unmute backend is single-model-per-deployment.** Upstream's `autoselect_model()` refuses to choose when more than one model is available on the LLM endpoint. Since our shim exposes every registered agent as a separate OpenAI "model" id, the operator must pin one via `KYUTAI_LLM_MODEL` (now set to `${AGORA_DEFAULT_AGENT_ID:-agora-engineering-manager}` in `docker-compose.unmute.yml`). Net effect: **one Unmute backend serves one voice agent at a time**. Multi-agent voice would need either a per-session `model` field in Unmute's session.update (an upstream patch) or running multiple Unmute backends behind a routing layer (out of scope for Phase 7). Documented as the 7.7c "Stop-and-discuss → small targeted fix" outcome.
+
+
+
 - Per-agent Kyutai voice picker UI (workspace panel settings tab). Each agent currently shares `unmute-prod-website/default_voice.wav`. The operator (Alton) noted that distinguishing agents by voice matters more to humans than agents; a future small UX pass adds the picker.
 - Sounddevice device-picker UI in the GUI. Operator currently can't tell which `sounddevice` index is which from the GUI; manual `--input-device` selection on the CLI is the workaround.
 - Discord MCP server emitting non-standard `method: "log"` notifications. Operator-scheduled Discord maintenance sprint.

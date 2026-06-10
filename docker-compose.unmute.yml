@@ -196,6 +196,16 @@ services:
       # without the var so a misconfigured operator gets a clear error
       # at `docker compose up` rather than a 401 at runtime.
       KYUTAI_LLM_API_KEY: ${AGORA_VOICE_SHIM_API_KEY:?AGORA_VOICE_SHIM_API_KEY must be set so Unmute can authenticate to the shim (Phase 7.7a)}
+      # Phase 7.7c — pin the model Unmute uses. Upstream's
+      # `autoselect_model()` refuses to choose when more than one
+      # model is available on the LLM endpoint, and our shim exposes
+      # every registered agent as a separate model id. Pinning here
+      # is the only way to bootstrap; one Unmute backend = one voice
+      # agent (documented as a §13 finding in
+      # docs/phase7_voice_redesign.md). Operator overrides the
+      # default by exporting AGORA_DEFAULT_AGENT_ID before
+      # `docker compose up`.
+      KYUTAI_LLM_MODEL: ${AGORA_DEFAULT_AGENT_ID:-agora-engineering-manager}
     ports:
       # Unmute's backend listens on container port 80 (per upstream's
       # traefik label `loadbalancer.server.port=80`). Upstream hides

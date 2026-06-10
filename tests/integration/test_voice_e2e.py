@@ -38,10 +38,22 @@ Marked ``pytest.mark.integration``; excluded from default
 ``make test``. Operators run via ``pytest tests/integration/`` after
 bringing up the stack per ``docs/DEPLOYMENT.md`` §Voice Stack.
 
-The LLM provider is mocked via the existing ``MockProvider``
-pattern from ``test_voice_shim_e2e.py`` — the round-trip exercises
-real audio, real STT, real TTS, and real WebSocket transport, while
-spending zero Anthropic budget.
+.. warning::
+    The MockProvider injection at the bottom of this module replaces
+    the **in-test orchestrator**'s provider. Unmute, however, calls
+    the **out-of-process shim** (started separately via
+    ``agora voice-shim``), which runs its OWN orchestrator + real
+    Anthropic provider. So this E2E test currently **fires a real
+    LLM call** for each run. Expected cost: a few cents per execution
+    against a short prompt.
+
+    A hermetic alternative would require either (a) reworking the
+    shim to support a test-only mock-provider mode, or (b) starting
+    a test shim in-process on port 8002 (operator's live shim must
+    be killed first). Both are post-Phase-7 work; the current
+    "burns small Anthropic budget per run" trade-off is acceptable
+    for occasional latency verification. Tracked as a §13 cleanup
+    item in docs/VOICE_TUNING.md.
 """
 
 from __future__ import annotations
