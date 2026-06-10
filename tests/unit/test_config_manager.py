@@ -246,4 +246,29 @@ class TestModels:
     def test_available_models(self, mgr):
         models = mgr.get_available_models()
         assert len(models) >= 2
-        assert "claude-sonnet-4-5-20250929" in models
+        # Current canonical lineup (verified 2026-06-10).
+        assert "claude-sonnet-4-6" in models
+        assert "claude-opus-4-8" in models
+
+    def test_available_models_returns_module_constant(self, mgr):
+        """`get_available_models()` must return the single-source
+        module constant. If a parallel hardcoded list is reintroduced
+        in the wizard, the M2 single-sourcing has regressed."""
+        from agora.core.config_manager import AVAILABLE_MODELS
+        assert mgr.get_available_models() == list(AVAILABLE_MODELS)
+
+    def test_wizard_combo_matches_available_models(self):
+        """Pin the single-sourcing contract: the agent_wizard's
+        QComboBox is populated from the same module constant
+        ConfigManager exposes — they cannot drift. This test imports
+        the wizard module (which requires Qt) only at runtime so it
+        runs alongside the rest of the GUI suite."""
+        try:
+            from agora.core.config_manager import AVAILABLE_MODELS
+            from agora.ui.widgets import agent_wizard
+        except ImportError as exc:
+            import pytest
+            pytest.skip(f"Qt/GUI not importable: {exc}")
+        # The wizard module imports AVAILABLE_MODELS as a top-level
+        # symbol — assert that's the same object.
+        assert agent_wizard.AVAILABLE_MODELS is AVAILABLE_MODELS

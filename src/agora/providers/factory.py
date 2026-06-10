@@ -52,7 +52,7 @@ def create_provider(config: ProviderConfig) -> LLMProvider:
         >>> from agora.providers import ProviderConfig, create_provider
         >>> config = ProviderConfig(
         ...     provider_type="anthropic",
-        ...     model="claude-sonnet-4-5-20250929"
+        ...     model="claude-sonnet-4-6"
         ... )
         >>> provider = create_provider(config)
         >>> await provider.connect()

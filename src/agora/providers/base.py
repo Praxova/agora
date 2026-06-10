@@ -277,6 +277,6 @@ class LLMProvider(abc.ABC):
         """Model identifier for logging and UI.
 
         Returns:
-            Model name string (e.g., "claude-sonnet-4-5-20250929", "llama3.1:8b").
+            Model name string (e.g., "claude-sonnet-4-6", "llama3.1:8b").
         """
         return self.config.model

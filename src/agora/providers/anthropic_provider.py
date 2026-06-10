@@ -23,6 +23,29 @@ from agora.providers.base import (
 )
 
 
+# Model families that REJECT (400) `temperature`/`top_p`/`top_k` and the
+# legacy `thinking: {type: "enabled", budget_tokens: N}` form. They use
+# adaptive thinking only. Verified 2026-06-10 against
+# https://platform.claude.com/docs/en/about-claude/models/migration-guide.
+#
+# Prefix matching is deliberate here (M1's "explicit per-name keys" rule
+# was about *pricing* — silent rate fallback. Here the failure mode is
+# the opposite: not matching produces a loud 400 from the API, never a
+# silent wrong answer). Add a new family member here when it ships;
+# absence => API rejects the call, and the operator notices immediately.
+_ADAPTIVE_ONLY_PREFIXES: tuple[str, ...] = (
+    "claude-fable-",
+    "claude-opus-4-7",
+    "claude-opus-4-8",
+)
+
+
+def _is_adaptive_only(model: str) -> bool:
+    """Return True for models that require adaptive thinking and
+    reject sampling parameters. See :data:`_ADAPTIVE_ONLY_PREFIXES`."""
+    return model.startswith(_ADAPTIVE_ONLY_PREFIXES)
+
+
 class AnthropicProvider(LLMProvider):
     """Anthropic Claude API — the current default provider.
 
@@ -107,6 +130,44 @@ class AnthropicProvider(LLMProvider):
             return True
         except Exception:
             return False
+
+    def _apply_thinking_and_temperature(
+        self, kwargs: dict[str, Any],
+    ) -> None:
+        """Decide thinking config + temperature for the active model.
+
+        Fable 5 / Opus 4.7 / Opus 4.8 removed sampling parameters
+        (``temperature``/``top_p``/``top_k``) — sending any returns 400.
+        They also removed enabled-mode thinking with a fixed
+        ``budget_tokens``; adaptive thinking is the only on-mode. On
+        those models we honour a configured ``thinking_budget_tokens``
+        by switching to ``thinking: {type: "adaptive"}`` (no explicit
+        budget — the model self-paces) and never set ``temperature``.
+        Adaptive thinking also enables interleaved thinking
+        automatically, so the ``interleaved-thinking-2025-05-14`` beta
+        is intentionally omitted on these models.
+
+        Older models keep the prior behaviour: a configured budget
+        triggers enabled-mode thinking + the interleaved-thinking beta;
+        otherwise ``temperature`` is set normally.
+        """
+        thinking_budget = self.config.extra.get("thinking_budget_tokens")
+        if _is_adaptive_only(self.config.model):
+            if thinking_budget:
+                # The budget value is ignored — adaptive thinking has
+                # no fixed budget knob. We still surface that the
+                # operator asked for thinking by enabling it.
+                kwargs["thinking"] = {"type": "adaptive"}
+            # No temperature; sampling parameters return 400 here.
+            return
+
+        if thinking_budget:
+            kwargs["thinking"] = {
+                "type": "enabled", "budget_tokens": thinking_budget,
+            }
+            kwargs["betas"] = ["interleaved-thinking-2025-05-14"]
+        else:
+            kwargs["temperature"] = self.config.temperature
 
     def _translate_tools(self, tools: list[ToolDefinition]) -> list[dict[str, Any]]:
         """Convert Agora tool definitions to Anthropic's format.
@@ -231,14 +292,7 @@ class AnthropicProvider(LLMProvider):
         if api_tools:
             kwargs["tools"] = api_tools
 
-        # Extended thinking — when enabled, temperature must NOT be set
-        # (Anthropic requires betas header + thinking block; min budget 1024 tokens)
-        thinking_budget = self.config.extra.get("thinking_budget_tokens")
-        if thinking_budget:
-            kwargs["thinking"] = {"type": "enabled", "budget_tokens": thinking_budget}
-            kwargs["betas"] = ["interleaved-thinking-2025-05-14"]
-        else:
-            kwargs["temperature"] = self.config.temperature
+        self._apply_thinking_and_temperature(kwargs)
 
         # Use Anthropic's streaming API
         with self.client.messages.stream(**kwargs) as stream:
@@ -312,13 +366,7 @@ class AnthropicProvider(LLMProvider):
         if api_tools:
             kwargs["tools"] = api_tools
 
-        # Extended thinking — when enabled, temperature must NOT be set
-        thinking_budget = self.config.extra.get("thinking_budget_tokens")
-        if thinking_budget:
-            kwargs["thinking"] = {"type": "enabled", "budget_tokens": thinking_budget}
-            kwargs["betas"] = ["interleaved-thinking-2025-05-14"]
-        else:
-            kwargs["temperature"] = self.config.temperature
+        self._apply_thinking_and_temperature(kwargs)
 
         response = self.client.messages.create(**kwargs)
 

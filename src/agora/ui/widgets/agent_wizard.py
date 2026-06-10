@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QWizardPage,
 )
 
+from agora.core.config_manager import AVAILABLE_MODELS
 from agora.core.models import AgentConfig, VoiceConfig
 
 logger = logging.getLogger(__name__)
@@ -197,13 +198,11 @@ class _RuntimePage(QWizardPage):
         layout = QFormLayout(self)
         layout.setSpacing(10)
 
-        # Model
+        # Model. Sourced from agora.core.config_manager.AVAILABLE_MODELS
+        # so wizard + ConfigManager.get_available_models() agree on the
+        # roster — see config_manager docstring for the maintenance rule.
         self._model = QComboBox()
-        self._model.addItems([
-            "claude-sonnet-4-5-20250929",
-            "claude-haiku-4-5-20251001",
-            "claude-opus-4-6",
-        ])
+        self._model.addItems(AVAILABLE_MODELS)
         layout.addRow("Model:", self._model)
 
         # Max tokens

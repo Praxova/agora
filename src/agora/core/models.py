@@ -67,7 +67,7 @@ class ProviderConfigModel(BaseModel):
     the actual provider instance.
     """
     type: str = "anthropic"
-    model: str = "claude-sonnet-4-5-20250929"
+    model: str = "claude-sonnet-4-6"
     endpoint: str = ""
     api_key_env: str = ""
     max_tokens: int = 4096
@@ -171,7 +171,7 @@ class AgentConfig(BaseModel):
     capabilities: list[str]               # Topics/domains this agent handles
     can_provide_artifacts: list[str] = Field(default_factory=list)
     system_prompt: str                    # Base system prompt (registry gets injected at runtime)
-    model: str = "claude-sonnet-4-5-20250929"
+    model: str = "claude-sonnet-4-6"
     max_tokens: int = 4096
     # Phase 7.7b: VoiceConfig sub-model (was `voice: str` for Phase 5
     # Kokoro). The §10-canonical four-field block; legacy string YAMLs

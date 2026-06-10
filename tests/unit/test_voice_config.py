@@ -134,10 +134,11 @@ class TestAgentYamlsParse:
         assert cfg.voice.ack_required is True
 
     def test_count_matches_migration_report(self):
-        """30 YAMLs at the time of migration; this guards against an
-        unexpected file disappearing or appearing without a matching
-        test update."""
-        assert len(_agent_yaml_paths()) == 30
+        """30 YAMLs at the time of the 7.7b voice-migration snapshot,
+        plus 1 (voice-e2e-brief, added during 7.7c — commit bc141cb).
+        Guards against an unexpected file disappearing or appearing
+        without a matching test update."""
+        assert len(_agent_yaml_paths()) == 31
 
 
 # ===========================================================================

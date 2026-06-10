@@ -28,7 +28,7 @@ class TestAgentConfigBuilding:
             system_prompt="You are a test agent.",
         )
         assert config.agent_id == "test-agent"
-        assert config.model == "claude-sonnet-4-5-20250929"
+        assert config.model == "claude-sonnet-4-6"
         assert config.max_tokens == 4096
         assert config.runtime_type == "messages"
         # Phase 7.7b: AgentConfig.voice is a VoiceConfig sub-model;

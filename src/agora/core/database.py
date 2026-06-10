@@ -33,7 +33,7 @@ SCHEMA_SQL = [
         capabilities    TEXT NOT NULL,
         artifacts       TEXT NOT NULL DEFAULT '[]',
         system_prompt   TEXT NOT NULL,
-        model           TEXT NOT NULL DEFAULT 'claude-sonnet-4-5-20250929',
+        model           TEXT NOT NULL DEFAULT 'claude-sonnet-4-6',
         max_tokens      INTEGER NOT NULL DEFAULT 4096,
         mcp_servers     TEXT NOT NULL DEFAULT '[]',
         status          TEXT NOT NULL DEFAULT 'idle',

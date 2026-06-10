@@ -85,7 +85,7 @@ class CodeAgentRuntime:
             "agent_id": agent_id,
             "name": agent_id,
             "voice": "af_heart",
-            "model": "claude-sonnet-4-5-20250929",
+            "model": "claude-sonnet-4-6",
             "max_tokens": 16384,
             "mcp_servers": [],
             "capabilities": [],

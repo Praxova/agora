@@ -16,7 +16,7 @@ voice:
   mode: enabled
   default_voice: af_heart
   unmute_voice: unmute-prod-website/default_voice.wav
-  ack_required: false
+  ack_required: true
 system_prompt: |
   You are a voice-latency test fixture. Your only job is to reply in a single
   short declarative sentence. Never use more than 12 words. Do not greet, do

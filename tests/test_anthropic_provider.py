@@ -363,3 +363,108 @@ class TestSendMessageStreaming:
                 [{"role": "user", "content": "Hello"}], "System prompt"
             ):
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Adaptive-only model guard (M2)
+#
+# Fable 5, Opus 4.7, and Opus 4.8 remove the legacy `temperature` knob
+# (sending it returns 400) and remove `thinking: {type: "enabled",
+# budget_tokens: N}` (also 400). They use adaptive thinking only. The
+# provider now detects this family and emits `{type: "adaptive"}` /
+# omits temperature instead. These tests pin the kwargs the provider
+# would send so the next agent-YAML bump doesn't silently 400 every
+# request.
+# ---------------------------------------------------------------------------
+
+
+def _make_provider(model: str, thinking_budget: int | None = None):
+    """Build a provider against ``model`` for kwargs-shape inspection."""
+    extra: dict = {}
+    if thinking_budget is not None:
+        extra["thinking_budget_tokens"] = thinking_budget
+    return AnthropicProvider(ProviderConfig(
+        provider_type="anthropic",
+        model=model,
+        max_tokens=4096,
+        api_key_env="TEST_ANTHROPIC_KEY",
+        temperature=0.7,
+        extra=extra,
+    ))
+
+
+class TestAdaptiveOnlyModelGuard:
+
+    def test_legacy_model_no_thinking_uses_temperature(self):
+        """Sonnet 4.6 (still accepts ``temperature``) — provider sets it
+        as before. Guard does not fire."""
+        provider = _make_provider("claude-sonnet-4-6")
+        kwargs: dict = {}
+        provider._apply_thinking_and_temperature(kwargs)
+        assert kwargs == {"temperature": 0.7}
+
+    def test_legacy_model_with_budget_uses_enabled_thinking(self):
+        """Opus 4.6 (legacy path) — budget switches to enabled-mode
+        thinking + the interleaved-thinking beta, no temperature."""
+        provider = _make_provider("claude-opus-4-6", thinking_budget=8000)
+        kwargs: dict = {}
+        provider._apply_thinking_and_temperature(kwargs)
+        assert kwargs == {
+            "thinking": {"type": "enabled", "budget_tokens": 8000},
+            "betas": ["interleaved-thinking-2025-05-14"],
+        }
+
+    def test_opus_4_8_no_thinking_strips_temperature(self):
+        """Opus 4.8 rejects ``temperature`` — provider must NOT set it,
+        even without a thinking budget. Without this guard the M3
+        Opus YAML bump 400s every request."""
+        provider = _make_provider("claude-opus-4-8")
+        kwargs: dict = {}
+        provider._apply_thinking_and_temperature(kwargs)
+        assert kwargs == {}
+
+    def test_opus_4_8_with_budget_uses_adaptive(self):
+        """Opus 4.8 + thinking budget → adaptive thinking, no budget
+        echoed back (adaptive self-paces), no interleaved-thinking beta
+        (adaptive enables interleaved automatically), no temperature."""
+        provider = _make_provider("claude-opus-4-8", thinking_budget=8000)
+        kwargs: dict = {}
+        provider._apply_thinking_and_temperature(kwargs)
+        assert kwargs == {"thinking": {"type": "adaptive"}}
+
+    def test_opus_4_7_treated_as_adaptive_only(self):
+        provider = _make_provider("claude-opus-4-7")
+        kwargs: dict = {}
+        provider._apply_thinking_and_temperature(kwargs)
+        assert kwargs == {}
+
+    def test_fable_5_no_thinking_strips_temperature(self):
+        """Fable 5 also rejects ``temperature`` and rejects an explicit
+        ``{type: "disabled"}`` — the provider must emit neither."""
+        provider = _make_provider("claude-fable-5")
+        kwargs: dict = {}
+        provider._apply_thinking_and_temperature(kwargs)
+        # Empty kwargs — no thinking, no temperature, nothing to 400 on.
+        assert kwargs == {}
+
+    def test_fable_5_with_budget_uses_adaptive(self):
+        provider = _make_provider("claude-fable-5", thinking_budget=8000)
+        kwargs: dict = {}
+        provider._apply_thinking_and_temperature(kwargs)
+        assert kwargs == {"thinking": {"type": "adaptive"}}
+
+    def test_dated_opus_4_8_variant_also_treated_as_adaptive_only(self):
+        """Future-proofing: a dated Opus 4.8 string (if Anthropic ships
+        one) must trigger the guard via the ``claude-opus-4-8`` prefix.
+        Without this, the guard would silently miss the dated form
+        when it lands."""
+        provider = _make_provider("claude-opus-4-8-20260301")
+        kwargs: dict = {}
+        provider._apply_thinking_and_temperature(kwargs)
+        assert kwargs == {}
+
+    def test_dated_fable_variant_also_triggers_guard(self):
+        provider = _make_provider("claude-fable-6-20270101")
+        kwargs: dict = {}
+        provider._apply_thinking_and_temperature(kwargs)
+        assert kwargs == {}

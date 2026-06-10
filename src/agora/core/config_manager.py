@@ -335,9 +335,35 @@ class ConfigManager:
         return self.config_dir / f"{agent_id}.yaml"
 
     def get_available_models(self) -> list[str]:
-        """Return available model choices for the GUI dropdown."""
-        return [
-            "claude-sonnet-4-5-20250929",
-            "claude-haiku-4-5-20251001",
-            "claude-opus-4-6",
-        ]
+        """Return available model choices for the GUI dropdown.
+
+        Single-sourced from :data:`AVAILABLE_MODELS` at the module
+        level — the wizard's combo also reads that constant, so the
+        two presentations cannot drift. To add a model, edit
+        :data:`AVAILABLE_MODELS`.
+        """
+        return list(AVAILABLE_MODELS)
+
+
+# ---------------------------------------------------------------------------
+# Single source for the GUI / wizard model dropdown.
+#
+# Lineup verified 2026-06-10 against
+# https://platform.claude.com/docs/en/about-claude/models/overview.
+# Order matters for the dropdown — most capable first.
+#
+# Sonnet 4.6 is current — there is no Sonnet 4.8. Haiku 4.5 ships as the
+# dated alias `claude-haiku-4-5-20251001` (the SDK exposes both the
+# alias and the dated string in its Literal; the dated form is the
+# legacy default left in place to match pre-M2 catalog presentation).
+#
+# The wizard at src/agora/ui/widgets/agent_wizard.py imports this
+# constant directly — do NOT introduce a second copy of the list there.
+# ---------------------------------------------------------------------------
+
+AVAILABLE_MODELS: list[str] = [
+    "claude-fable-5",
+    "claude-opus-4-8",
+    "claude-sonnet-4-6",
+    "claude-haiku-4-5-20251001",
+]

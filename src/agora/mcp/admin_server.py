@@ -193,7 +193,7 @@ async def agora_list_agents() -> str:
             "name": a.get("name"),
             "description": a.get("description"),
             "capabilities": a.get("capabilities", []),
-            "model": a.get("model", "claude-sonnet-4-5-20250929"),
+            "model": a.get("model", "claude-sonnet-4-6"),
             "runtime_type": a.get("runtime_type", "messages"),
             "mcp_server_count": len(a.get("mcp_servers", [])),
         })
@@ -660,7 +660,7 @@ async def _register_agent_in_db(data: dict[str, Any]) -> None:
             json.dumps(data.get("capabilities", [])),
             json.dumps(data.get("can_provide_artifacts", [])),
             data.get("system_prompt", ""),
-            data.get("model", "claude-sonnet-4-5-20250929"),
+            data.get("model", "claude-sonnet-4-6"),
             data.get("max_tokens", 4096),
             json.dumps(data.get("mcp_servers", [])),
         ),
@@ -697,7 +697,7 @@ async def agora_create_agent(
     description: str,
     capabilities: list[str],
     system_prompt: str,
-    model: str = "claude-sonnet-4-5-20250929",
+    model: str = "claude-sonnet-4-6",
     max_tokens: int = 4096,
     can_provide_artifacts: list[str] | None = None,
     voice: str = "af_heart",
@@ -720,7 +720,7 @@ async def agora_create_agent(
         capabilities: List of topics/domains this agent handles
                       (e.g., ['data analysis', 'SQL', 'visualization']).
         system_prompt: The base system prompt for this agent.
-        model: Claude model to use (default: claude-sonnet-4-5-20250929).
+        model: Claude model to use (default: claude-sonnet-4-6).
         max_tokens: Maximum response tokens (default: 4096).
         can_provide_artifacts: Types of artifacts this agent can produce.
         voice: Kokoro TTS voice ID (default: af_heart).
