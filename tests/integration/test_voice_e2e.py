@@ -248,7 +248,7 @@ class TestVoiceE2E:
             # sends `start` — the replayer hooks `handle_start` to
             # trigger on the first start command.
             pcm = load_pcm_for_injection(str(_FIXTURE_WAV))
-            attach_pcm_replayer(server, pcm)
+            pcm_done_event = attach_pcm_replayer(server, pcm)
 
             await server.start("127.0.0.1", 0)
             assert server._server is not None
@@ -276,10 +276,19 @@ class TestVoiceE2E:
                         "voice_id": "unmute-prod-website/default_voice.wav",
                     }))
 
-                    # T0: PCM injection complete (replayer finishes).
-                    # Approximated as: connected + replay duration.
+                    # T0: actual end of PCM (voice) injection — the
+                    # replayer sets ``pcm_done_event`` when the WAV
+                    # content has been fully pushed into the input
+                    # queue, BEFORE the silence-tail pad that triggers
+                    # VAD. This is the semantic equivalent of "user
+                    # stopped speaking" on a live mic, so TTFA isn't
+                    # contaminated by the 1.5 s VAD pad or by replay
+                    # scheduling jitter.
                     replay_duration_s = len(pcm) / (24_000 * 2)
-                    t0_marker = time.monotonic() + replay_duration_s
+                    await asyncio.wait_for(
+                        pcm_done_event.wait(), timeout=10.0,
+                    )
+                    t0_marker = time.monotonic()
 
                     deadline = time.monotonic() + 60.0
                     saw_connected = False

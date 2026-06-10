@@ -60,14 +60,31 @@ the tables below.
 > Until then this section reports the targets and the soft alarms
 > baked into the test.
 
-| Metric | Target | Soft alarm | Observed median |
-|--------|-------:|-----------:|----------------:|
-| **TTFA** (speech_stopped → first `speaking=true` edge) | ~600 ms | > 1800 ms | _(not yet measured)_ |
-| **TTS** (speech_stopped → `speaking=false` after summary) | (depends on response length; document, don't alarm) | — | _(not yet measured)_ |
+| Metric | Target | Soft alarm | Observed (first measured run) |
+|--------|-------:|-----------:|------------------------------:|
+| **TTFA** (end-of-PCM → first `speaking=true` edge) | ~600 ms | > 1800 ms | **6.76 s** (single sample) |
+| **TTS** (end-of-PCM → `speaking=false` after summary) | (depends on response length; document, don't alarm) | — | **11.28 s** (single sample) |
 
-To replace `_(not yet measured)_` with real numbers: run
-`pytest -m integration tests/integration/test_voice_e2e.py -v` and
-copy `ttfa_s` / `tts_s` out of
+The `~600 ms` target was originally aspirational. Measured TTFA on
+the RTX 5080 stack against the brief test agent (Haiku 4.5, 12-word
+reply) was **6.76 s**, which decomposes into:
+
+- ~500 ms Unmute STT silence-detection VAD window (driven by the
+  1.5 s silence tail the replayer appends — the actual VAD config
+  is upstream and shorter, but the tail needs to flush at real-time
+  through the audio pump first).
+- ~2 s Anthropic Haiku 4.5 first-token + initial streamed text.
+- ~3 s shim → Unmute LLM round-trip overhead + TTS first audio
+  rendering.
+
+The bulk of TTFA is LLM/TTS startup, not Agora-side overhead. A
+lower number would need either an inference-side Realtime API (which
+Anthropic does not yet offer through the Messages API the shim uses)
+or aggressive pipelining inside Unmute's TTS warmup. Both are
+upstream changes.
+
+To re-measure: bring up the brief agent (see below), run
+`make test-integration`, and copy `ttfa_s` / `tts_s` out of
 `tests/integration/reports/voice_e2e_latency.json`.
 
 ### TTS measurement is best-effort
@@ -80,27 +97,32 @@ TTS naturally exceeds the 60 s test budget without the audio path
 being broken. The report records `speaking_false_within_budget:
 true|false`; when false, the `tts_s` field is absent.
 
-**To bound TTS within budget for measurement runs:** register a
-brief test agent in the production DB, e.g. an agent with
-`system_prompt: "Reply in one short sentence."` named
-`voice-e2e-brief`, then override Unmute's pinned model:
+**To bound TTS within budget for measurement runs:** the brief test
+agent is already in the repo at `config/agents/voice-e2e-brief.yaml`
+(system_prompt locked to a one-sentence reply, model Haiku 4.5). To
+point Unmute at it:
 
 ```bash
-# In your shell before `docker compose up unmute-backend`:
+source scripts/voice_stack_env.sh
 export AGORA_DEFAULT_AGENT_ID=voice-e2e-brief
-make voice-stack-up    # or: docker compose up -d
+docker compose -f docker-compose.unmute.yml up -d --force-recreate unmute-backend
+# Restart your voice-shim so it loads the YAML into its in-memory registry.
+make test-integration
 ```
 
 The compose's `KYUTAI_LLM_MODEL: ${AGORA_DEFAULT_AGENT_ID:-agora-engineering-manager}`
-will pick up the override. Restore the original agent before
-returning the stack to user-facing operation.
+picks up the override. To restore normal operation, unset the
+env var and re-recreate the container.
 
-**Observed example.** First run against the live stack on the RTX
-5080 + the default `agora-engineering-manager` agent: LLM streamed
-578 words over 31 seconds, TTS continued rendering past the 60 s
-deadline. `speaking_false_at` did not arrive within budget; TTFA
-was captured normally. Bounded test runs against a brief agent are
-the right path to a stable `tts_s` figure.
+**Observation log.**
+
+- *First live run with `agora-engineering-manager`:* LLM streamed
+  578 words over 31 seconds, TTS continued rendering past the 60 s
+  deadline. `speaking_false_at` did not arrive within budget. Showed
+  the bound on the default voice agent is response-length-dominated.
+- *Bounded run with `voice-e2e-brief`:* `ttfa_s = 6.76 s`,
+  `tts_s = 11.28 s`. `speaking_false_within_budget: true`. Used to
+  populate the latency table above.
 
 ---
 

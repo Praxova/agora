@@ -296,7 +296,7 @@ _REPLAY_BLOCK_BYTES = 800 * 2
 _REPLAY_BLOCK_INTERVAL_S = 800 / 24_000  # ≈ 33.3 ms
 
 
-def attach_pcm_replayer(server: Any, pcm: bytes) -> None:
+def attach_pcm_replayer(server: Any, pcm: bytes) -> asyncio.Event:
     """Arm a one-shot PCM replayer on an already-running ControlServer.
 
     The replayer triggers when the first ``start`` command arrives.
@@ -314,6 +314,14 @@ def attach_pcm_replayer(server: Any, pcm: bytes) -> None:
     pattern in upstream's
     ``scripts/example_websocket_client.py:send_messages``.
 
+    Returns an :class:`asyncio.Event` that fires when the PCM (voice)
+    portion has been fully pushed into the input queue — i.e. the
+    moment analogous to "user stopped speaking" for latency
+    measurement. The silence tail is appended *after* the event sets,
+    so a caller awaiting this event gets a clean T0 for TTFA
+    (time-to-first-audio) calculations without the 1.5 s VAD-trigger
+    pad contaminating the number.
+
     The replayer is one-shot: subsequent ``start`` commands re-use
     the live mic path (if any). For multi-turn replay, wrap a fresh
     ``attach_pcm_replayer`` call around each session start.
@@ -326,6 +334,8 @@ def attach_pcm_replayer(server: Any, pcm: bytes) -> None:
     _SILENCE_TAIL_BYTES = int(1.5 * 24_000 * 2)
     _silence_tail = b"\x00" * _SILENCE_TAIL_BYTES
 
+    pcm_done = asyncio.Event()
+
     async def _replay() -> None:
         await asyncio.sleep(_REPLAY_BLOCK_INTERVAL_S)  # let pump arm
         pos = 0
@@ -336,6 +346,7 @@ def attach_pcm_replayer(server: Any, pcm: bytes) -> None:
                 session.audio_io._input_queue.put_nowait(chunk)
             except Exception:
                 logger.exception("voice-audio: replay put_nowait failed")
+                pcm_done.set()  # unblock waiters even on failure
                 return
             await asyncio.sleep(_REPLAY_BLOCK_INTERVAL_S)
         logger.info(
@@ -343,6 +354,10 @@ def attach_pcm_replayer(server: Any, pcm: bytes) -> None:
             "appending %d bytes of silence to trigger VAD speech-stopped",
             pos, _SILENCE_TAIL_BYTES,
         )
+        # Signal "voice content finished" — analogous to the moment
+        # the user stops speaking on a live mic. Set BEFORE the
+        # silence tail so TTFA isn't contaminated by the 1.5 s pad.
+        pcm_done.set()
         # Now push silence chunks at the same cadence so VAD fires.
         spos = 0
         while spos < _SILENCE_TAIL_BYTES:
@@ -370,3 +385,4 @@ def attach_pcm_replayer(server: Any, pcm: bytes) -> None:
             asyncio.create_task(_replay(), name="voice-audio-pcm-replay")
 
     session.handle_start = hooked_handle_start  # type: ignore[method-assign]
+    return pcm_done

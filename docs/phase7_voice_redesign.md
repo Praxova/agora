@@ -684,7 +684,7 @@ None. Voice mode is a runtime flag, not a persisted attribute. Conversation hist
 
 The work decomposes into seven sub-phases. Each is sized for a single Claude Code session (1–3 hours of focused implementation work). They proceed in order, except where parallelization is explicitly noted.
 
-### Phase 7 status (as of 2026-06-07)
+### Phase 7 status (as of 2026-06-10)
 
 | Sub-phase | Status | Closing commit |
 |-----------|--------|----------------|
@@ -702,9 +702,21 @@ The work decomposes into seven sub-phases. Each is sized for a single Claude Cod
 | 7.6b-2 — GUI ↔ audio integration | ✅ Done | `c206cde` + fixes |
 | 7.7a — Shim ↔ Unmute auth gap closure | ✅ Done | `75cfc90` |
 | 7.7b — Per-agent voice YAML hygiene | ✅ Done | `7a5fb68` |
-| 7.7c — E2E + measurements + tuning + polish | ✅ Done | `dd1f654` |
+| 7.7c — E2E + measurements + tuning + polish | ✅ Done | `dd1f654` + iterative live-stack fixes (`bcd85d7` `6316784` `6e9cd81` `7d7eb3b` `1080994` `04fb173`) |
 
-**Phase 7 is closed.** The voice redesign ships.
+**Phase 7 is closed; the audio path is now measured-not-blind.** First live run on the RTX 5080 stack against the brief test agent produced `ttfa_s = 6.76 s`, `tts_s = 11.28 s`, `speaking_false_within_budget = true`. Numbers recorded in `tests/integration/reports/voice_e2e_latency.json` and tabulated in `docs/VOICE_TUNING.md`. The compliance and stress harnesses (`scripts/voice_compliance.py`, `scripts/voice_stress.py`) ship with 7.7c but have not yet been exercised against the live stack — they are queued as the first post-Phase-7 measurement task.
+
+The iterative fixes that landed during the first live-stack closeout (a protocol-gap walk that converged on a working pipeline):
+
+| Fix | Commit | What was wrong |
+|-----|--------|----------------|
+| Compose env wiring | `6316784` | Unmute needed `KYUTAI_LLM_API_KEY` + a pinned `KYUTAI_LLM_MODEL` (multi-model autoselect refused). |
+| OpenAI `/v1/models` | `bcd85d7` | Unmute's `Chatbot.__init__` calls `openai.models.list()`; shim returned 404. |
+| Env helper | `6e9cd81` | `scripts/voice_stack_env.sh` to keep `AGORA_VOICE_SHIM_API_KEY` / `AGORA_UNMUTE_REPO_DIR` consistent across sessions. |
+| Silence tail | `7d7eb3b` | VAD never fired `speech_stopped`; replayer now appends 1.5 s of trailing zeros to flush VAD. |
+| Opus encoding | `1080994` | Unmute reads inbound audio via `sphn.OpusStreamReader`, not raw PCM. The `Ogg/Opus` re-encode closed the actual transport gap. |
+| Soft TTS assertion + brief agent | `04fb173` + this branch's brief-agent YAML | `speaking_false_at` was failing against the production engineering-manager (578-word reply); now best-effort, measurement runs use `voice-e2e-brief`. |
+| TTFA T0 fix | this branch | Replayer signals an `asyncio.Event` at the actual end of PCM injection; TTFA is no longer projected, so the number is trustworthy. |
 
 ### 7.1 — Voice Tag Parser Refactor
 
