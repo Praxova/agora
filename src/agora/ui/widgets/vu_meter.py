@@ -23,12 +23,19 @@ _WIDTH_PX = 100
 _HEIGHT_PX = 20
 
 # Visual styling.
-_BORDER_COLOR = QColor("#4b5563")          # subtle grey border
+_BORDER_COLOR = QColor("#6b7280")          # mid-grey border (slate-500, ~3:1 vs bg)
 _BG_COLOR = QColor("#1f2937")              # near-black fill background
 _LEVEL_COLOR_LOW = QColor("#10b981")       # green (matches OPEN_MIC button)
 _LEVEL_COLOR_MID = QColor("#fbbf24")       # amber
 _CLIP_COLOR = QColor("#ef4444")            # red — clip indicator above 0.9
 _INACTIVE_COLOR = QColor("#374151")        # grey — shown when not active
+
+# Baseline shown when active-but-quiet (level == 0). Phase 7.7c
+# polish: signals "channel armed, no signal" without looking dead.
+# Uses the OPEN_MIC green at lower brightness so the affordance is
+# unambiguous and visually consistent with the mic button.
+_BASELINE_COLOR = QColor("#059669")        # emerald-600 (~2.5:1 vs bg)
+_BASELINE_HEIGHT_PX = 2
 
 # Threshold at which the fill switches to the clip colour.
 _CLIP_THRESHOLD = 0.9
@@ -146,14 +153,15 @@ class VuMeter(QWidget):
             painter.setBrush(QBrush(colour))
             painter.drawRect(fill_rect)
         else:
-            # Phase 7.7c polish — faint baseline so "live but quiet"
-            # reads differently from "off." Two-pixel vertical strip
-            # at the left edge in the inactive grey so the operator
-            # can see the meter is alive and waiting for signal.
+            # Phase 7.7c polish — visible baseline so "live but quiet"
+            # reads differently from "off." A horizontal emerald strip
+            # spanning the bar at its vertical centre; the colour
+            # matches the OPEN_MIC mic button so the operator gets a
+            # consistent "channel armed" affordance even with no signal.
             baseline = QRectF(
-                2, (self.height() - 2) / 2.0,
-                self.width() - 4, 1,
+                2, (self.height() - _BASELINE_HEIGHT_PX) / 2.0,
+                self.width() - 4, _BASELINE_HEIGHT_PX,
             )
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(_INACTIVE_COLOR))
+            painter.setBrush(QBrush(_BASELINE_COLOR))
             painter.drawRect(baseline)
