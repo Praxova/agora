@@ -361,3 +361,4 @@ Provider tests are in `tests/`:
 - `config/agents/agora-engineering-manager.yaml` — System prompt references "FastAPI, WebSockets" and "HTML/CSS/JS (vanilla), WebSocket client" for the frontend — the actual GUI is PySide6/Qt6, not a web frontend.
 - `config/agents/it-agent-dev-ops.yaml` — Agora section references "SQLite (aiosqlite)" and "data/agora.db" — should reflect PostgreSQL.
 - `README.md` — Tech stack section lists "SQLite via aiosqlite" and does not mention the provider abstraction layer, Ollama, or OpenAI-compatible support. (Deferred to Session 15 per plan principle #6.)
+- `thinking_budget_tokens` is now semantically vestigial on adaptive-only models (Opus 4.7+, Fable) — presence merely toggles `thinking: {type: adaptive}`; the integer is ignored (see `_apply_thinking_and_temperature()`). Rename to an explicit `thinking: adaptive | off` config key once the legacy enabled-mode models age out. Added 2026-06-10 alongside M3b.

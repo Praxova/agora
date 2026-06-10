@@ -28,7 +28,8 @@ can_provide_artifacts:
 - ADRs (Architecture Decision Records)
 - implementation plans
 model: claude-opus-4-8
-max_tokens: 16384
+max_tokens: 32768
+thinking_budget_tokens: 10000  # presence enables adaptive thinking on Opus 4.7+/Fable (value ignored there; legacy budget on older models)
 voice:
   mode: enabled
   default_voice: af_heart
