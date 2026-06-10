@@ -128,8 +128,42 @@ env var and re-recreate the container.
 
 ## Voice-tag compliance table
 
-> Filled in when the operator runs the compliance harness against
-> live agents.
+> ⚠ **First run on 2026-06-10 revealed a layer mismatch in the
+> harness.** Numbers in the per-agent table below are unreliable
+> until the harness is reworked. See the deferral note immediately
+> below for what's wrong and the fix options.
+
+### B1 harness layer mismatch (open §13 item)
+
+The compliance harness drives the shim and reads the SSE response
+text, then greps it for `<voice_ack>` / `<voice_progress>` /
+`<voice_summary>` tags. But the shim's voice-mode SSE path is
+*designed* to strip those tags — `voice_event_to_text` at
+[`voice_shim/streaming.py:125`](../src/agora/voice_shim/streaming.py)
+returns just `event.content`, never the wrapped tag. Unmute consumes
+that output and only wants the spoken text; tags would be noise.
+
+Net effect on the first measured run: harness reported 0% ack /
+0% summary across 15 runs even though the agents' raw streams
+(visible in the report's `full_text`) clearly contained the
+three-utterance structure of a tag-emitting response.
+
+**Three rework options**, ranked by code surface:
+
+| Option | Where the rework lands | Effort |
+|--------|------------------------|-------:|
+| Add `extra_body.raw_tags=true` to the shim — bypasses `voice_event_to_text`, returns the full tagged stream. Harness sets it; production callers ignore it. | shim + harness | ~30 min |
+| Drive the runtime in-process — harness builds an `Orchestrator`, calls `runtime.send_message_streaming(voice_mode=True)`, reads the raw stream. Pattern matches `tests/integration/test_voice_e2e.py`. | harness only | ~45 min |
+| Inspect the orchestrator's history table after a shim call — agent's last assistant message has the raw tagged text on disk. Cheap but couples harness to DB schema. | harness + DB queries | ~20 min |
+
+Recommended: **option 1 (raw_tags flag)**. The shim already has a
+debug-friendly auth path and an `extra_body` parser; adding one
+extra parsed flag is a small, additive change with no production
+behavior risk. It also gives the operator a quick way to inspect
+agent output in voice mode for any reason (debugging, prompt
+tuning) without bypassing the shim.
+
+### Targets (locked by §4 of the design doc)
 
 ### Targets (locked by §4 of the design doc)
 
@@ -151,32 +185,57 @@ the data back for discussion before drafting tuning fixes.
 
 | Agent | ack rate | summary-when-required rate | progress emitted (runs) | ack ≤ 25 wd rate | summary ≤ 50 wd rate |
 |-------|---------:|---------------------------:|------------------------:|-----------------:|---------------------:|
-| agora-engineering-manager | _(tbd)_ | _(tbd)_ | _(tbd)_ | _(tbd)_ | _(tbd)_ |
-| agora-programmer | _(tbd)_ | _(tbd)_ | _(tbd)_ | _(tbd)_ | _(tbd)_ |
-| marketing-manager | _(tbd)_ | _(tbd)_ | _(tbd)_ | _(tbd)_ | _(tbd)_ |
+| agora-engineering-manager | _(deferred — see B1 layer mismatch above)_ | | | | |
+| agora-programmer | _(deferred — see B1 layer mismatch above)_ | | | | |
+| marketing-manager | _(deferred — see B1 layer mismatch above)_ | | | | |
 
-After the harness runs, replace `_(tbd)_` from
-`tests/integration/reports/voice_compliance.json` (look at the
-`per_agent` block).
+The raw numbers from the 2026-06-10 first run are in
+`tests/integration/reports/voice_compliance.json` for reference,
+but `voice_summary OK: 73%`, `voice_ack: 0%`, etc. reflect the
+stripped-tag SSE shape, NOT actual agent compliance. Re-run after
+landing one of the harness rework options above.
 
 ---
 
 ## Stress observations
 
-> Filled in after running `scripts/voice_stress.py`. Until then
-> this section just notes the observation points the harness
-> records.
-
-| Observation | Recorded by |
-|-------------|-------------|
-| Total turns attempted vs succeeded | `report.turns[].success` |
-| File descriptor count delta (`before` → `after`) | `report.fd_before`, `report.fd_after` |
-| Unmute restart triggered | `report.restart_triggered` |
-| First post-restart turn succeeded | `report.restart_observed_reconnect` |
-| Per-turn elapsed wall time | `report.turns[].elapsed_s` |
+| Observation | Recorded by | First measured run (2026-06-10) |
+|-------------|-------------|----------------------------------|
+| Total turns attempted vs succeeded | `report.turns[].success` | **13 / 15** |
+| File descriptor count delta (`before` → `after`) | `report.fd_before`, `report.fd_after` | **4 → 4 (Δ +0)** |
+| Unmute restart triggered | `report.restart_triggered` | **True** (t+150s) |
+| First post-restart turn succeeded | `report.restart_observed_reconnect` | **True** (turn 9 at t+160s) |
+| Per-turn elapsed wall time | `report.turns[].elapsed_s` | range 4.3s – 85.9s; see notes |
 
 A monotonic rise > 50 FDs across 5 minutes is a leak signal that
 trips the stop-and-discuss exit.
+
+### Notes on the first stress run
+
+The harness exited clean. Two findings worth flagging:
+
+- **Early-turn failures (turns 1–2) were timeout-driven, not
+  reconnect-driven.** Both turns streamed 1.6 KB / 1.8 KB of text
+  before hitting the harness's 60 s read timeout. This is the same
+  `agora-engineering-manager` verbosity issue we documented in the
+  Latency section — the agent gives long-form replies that exceed
+  the budget. Turn 3 onwards succeeded as the streamed-text rate
+  caught up with the budget (likely Anthropic prompt-cache hits as
+  the conversation history stabilised).
+- **Reconnect cleanly absorbed the Unmute restart.** Turn 9
+  (the first post-restart turn) succeeded at t+160s, ten seconds
+  after the restart trigger fired. The supervisor's
+  `reconnecting → connected` cycle from
+  `voice_audio/unmute_client.py` completed inside that window.
+- **FD count stable.** Zero delta over 5 minutes of shim load —
+  no leak signal.
+
+For tighter stress numbers on a future run, point the harness at
+`voice-e2e-brief` instead of `agora-engineering-manager` (override
+`_AGENT` at the top of the script). The brief agent's short replies
+keep all 15 turns inside the timeout budget; current EM-targeted
+run is realistic for "default operator workload" but mixes verbosity
+into the timeout signal.
 
 ---
 
@@ -234,6 +293,8 @@ which remain open:
 - **E2E test hits real Anthropic.** The MockProvider injection in `tests/integration/test_voice_e2e.py` targets the test's in-process orchestrator, but Unmute calls the OUT-OF-PROCESS shim with its own real orchestrator. Net effect: each E2E run fires a real LLM call (~few cents per execution). Hermetic alternatives require shim-side test-mode support or an in-process replacement shim on port 8002. Out of scope for Phase 7; acceptable trade-off for occasional latency verification.
 
 - **Unmute backend is single-model-per-deployment.** Upstream's `autoselect_model()` refuses to choose when more than one model is available on the LLM endpoint. Since our shim exposes every registered agent as a separate OpenAI "model" id, the operator must pin one via `KYUTAI_LLM_MODEL` (now set to `${AGORA_DEFAULT_AGENT_ID:-agora-engineering-manager}` in `docker-compose.unmute.yml`). Net effect: **one Unmute backend serves one voice agent at a time**. Multi-agent voice would need either a per-session `model` field in Unmute's session.update (an upstream patch) or running multiple Unmute backends behind a routing layer (out of scope for Phase 7). Documented as the 7.7c "Stop-and-discuss → small targeted fix" outcome.
+
+- **`voice_compliance.py` measures the wrong layer.** Harness drives the shim's voice-mode SSE, which strips voice tags before sending the channel content downstream. The harness sees only stripped content and reports 0% tag emission even when agents are correctly tagging their output. Fix options documented in the Voice-tag compliance section above. Recommendation: add `extra_body.raw_tags=true` to the shim. Not blocking Phase 7 because the E2E test already proves voice mode is functional end-to-end via the audio path; compliance is a separate measurement story.
 
 
 

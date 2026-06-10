@@ -704,7 +704,12 @@ The work decomposes into seven sub-phases. Each is sized for a single Claude Cod
 | 7.7b — Per-agent voice YAML hygiene | ✅ Done | `7a5fb68` |
 | 7.7c — E2E + measurements + tuning + polish | ✅ Done | `dd1f654` + iterative live-stack fixes (`bcd85d7` `6316784` `6e9cd81` `7d7eb3b` `1080994` `04fb173`) |
 
-**Phase 7 is closed; the audio path is now measured-not-blind.** First live run on the RTX 5080 stack against the brief test agent produced `ttfa_s = 6.76 s`, `tts_s = 11.28 s`, `speaking_false_within_budget = true`. Numbers recorded in `tests/integration/reports/voice_e2e_latency.json` and tabulated in `docs/VOICE_TUNING.md`. The compliance and stress harnesses (`scripts/voice_compliance.py`, `scripts/voice_stress.py`) ship with 7.7c but have not yet been exercised against the live stack — they are queued as the first post-Phase-7 measurement task.
+**Phase 7 is closed; the audio path is now measured-not-blind.** First live run on the RTX 5080 stack against the brief test agent produced `ttfa_s = 6.76 s`, `tts_s = 11.28 s`, `speaking_false_within_budget = true`. Numbers recorded in `tests/integration/reports/voice_e2e_latency.json` and tabulated in `docs/VOICE_TUNING.md`.
+
+First runs of the two ancillary harnesses (2026-06-10):
+
+- **`scripts/voice_stress.py`**: clean. 13/15 turns succeeded, FD delta = 0 across 5 minutes, mid-session Unmute restart absorbed by the reconnect supervisor (turn 9 succeeded at t+160s, 10 s after the restart). Two early-turn failures were timeout-driven (engineering-manager verbosity), not reconnect-driven.
+- **`scripts/voice_compliance.py`**: **harness layer mismatch — deferred.** The harness drives the shim's voice-mode SSE which intentionally strips voice tags (`voice_event_to_text` returns just channel content for Unmute), so the harness can't see emission rates. Three rework options documented in `docs/VOICE_TUNING.md`; recommendation is a new `extra_body.raw_tags=true` flag on the shim. Not blocking Phase 7 — voice mode is already proven functional end-to-end via the E2E test.
 
 The iterative fixes that landed during the first live-stack closeout (a protocol-gap walk that converged on a working pipeline):
 
