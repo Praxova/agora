@@ -27,7 +27,7 @@ can_provide_artifacts:
 - system diagrams
 - ADRs (Architecture Decision Records)
 - implementation plans
-model: claude-opus-4-6
+model: claude-opus-4-8
 max_tokens: 16384
 voice:
   mode: enabled
