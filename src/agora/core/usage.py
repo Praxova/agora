@@ -23,10 +23,58 @@ logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Pricing table (per million tokens, USD)
-# Updated: February 2026
+# Updated: June 2026 — verified against
+# https://platform.claude.com/docs/en/about-claude/pricing
+#
+# Keys are both the canonical alias strings (which agent YAMLs use, e.g.
+# `claude-opus-4-6`) AND legacy dated strings retained because historical
+# rows in the `usage_log` table reference them. `estimate_cost()` does an
+# exact-match lookup, so any agent whose model string isn't a key here
+# falls back to DEFAULT_PRICING (Sonnet 4.5 rates) — and now logs a
+# loud-but-debounced warning so the next stale string doesn't silently
+# undercount cost again.
+#
+# ``cache_write`` below is the 5-minute (default) cache-write rate. The
+# 1-hour TTL writes bill at 2x base input and are not separately modeled
+# — re-introduce a ``cache_write_1h`` column here if 1-hour caches become
+# a meaningful fraction of spend.
 # ---------------------------------------------------------------------------
 
 PRICING: dict[str, dict[str, float]] = {
+    # Canonical aliases (current generation — match what agent YAMLs use).
+    "claude-fable-5": {
+        "input": 10.00,
+        "output": 50.00,
+        "cache_read": 1.00,
+        "cache_write": 12.50,
+    },
+    "claude-opus-4-8": {
+        "input": 5.00,
+        "output": 25.00,
+        "cache_read": 0.50,
+        "cache_write": 6.25,
+    },
+    "claude-opus-4-6": {
+        "input": 5.00,
+        "output": 25.00,
+        "cache_read": 0.50,
+        "cache_write": 6.25,
+    },
+    "claude-sonnet-4-6": {
+        "input": 3.00,
+        "output": 15.00,
+        "cache_read": 0.30,
+        "cache_write": 3.75,
+    },
+    "claude-haiku-4-5": {
+        "input": 1.00,
+        "output": 5.00,
+        "cache_read": 0.10,
+        "cache_write": 1.25,
+    },
+    # Legacy dated strings — preserved because historical `usage_log`
+    # rows reference them. Do not remove until a backfill/migration that
+    # rewrites the `model` column to current aliases lands.
     "claude-sonnet-4-5-20250929": {
         "input": 3.00,
         "output": 15.00,
@@ -55,6 +103,14 @@ PRICING: dict[str, dict[str, float]] = {
 
 DEFAULT_PRICING = PRICING["claude-sonnet-4-5-20250929"]
 
+# Module-level set tracking which unknown model strings have already
+# fired a fallback warning, so daemon agents calling estimate_cost on
+# every turn don't spam the log. Reset to empty between processes; tests
+# that need a clean slate can clear it directly. Concurrent additions
+# from different threads are safe — at worst two threads both log the
+# warning for the same model name on the first miss.
+_warned_unknown_models: set[str] = set()
+
 
 def estimate_cost(
     model: str,
@@ -63,8 +119,27 @@ def estimate_cost(
     cache_read_tokens: int = 0,
     cache_creation_tokens: int = 0,
 ) -> float:
-    """Estimate cost in USD from token counts and model pricing."""
-    rates = PRICING.get(model, DEFAULT_PRICING)
+    """Estimate cost in USD from token counts and model pricing.
+
+    On an unknown model string this falls back to ``DEFAULT_PRICING``
+    (Sonnet 4.5 rates) **and** emits a one-time warning per model name
+    per process — historically the silent fallback let agents using
+    fresh aliases bill at the wrong rate undetected, weakening the
+    Dispatcher's daily budget gate.
+    """
+    rates = PRICING.get(model)
+    if rates is None:
+        rates = DEFAULT_PRICING
+        if model and model not in _warned_unknown_models:
+            _warned_unknown_models.add(model)
+            logger.warning(
+                "usage: unknown model %r — billing at fallback rate "
+                "(Sonnet 4.5: $%.2f/$%.2f per MTok). Add an entry to "
+                "agora.core.usage.PRICING to price this model "
+                "correctly. This warning fires once per model per "
+                "process.",
+                model, DEFAULT_PRICING["input"], DEFAULT_PRICING["output"],
+            )
     cost = (
         (input_tokens / 1_000_000) * rates["input"]
         + (output_tokens / 1_000_000) * rates["output"]

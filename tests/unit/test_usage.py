@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from agora.core import usage as usage_module
 from agora.core.usage import UsageTracker, estimate_cost
 
 
@@ -16,10 +17,22 @@ from agora.core.usage import UsageTracker, estimate_cost
 
 @pytest.fixture
 async def tracker(db):
-    """UsageTracker backed by in-memory DB."""
-    t = UsageTracker(db)
-    await t.ensure_table()
-    return t
+    """UsageTracker backed by the test DB. Schema is already created by
+    the ``db`` fixture's ``Database.connect()`` call — no separate
+    ``ensure_table`` step exists on UsageTracker (the wrapper class was
+    leaner-ified during the SQLite→Postgres migration)."""
+    return UsageTracker(db)
+
+
+@pytest.fixture(autouse=True)
+def _clear_pricing_warn_set():
+    """Reset the warn-once set between tests so each test sees a fresh
+    `_warned_unknown_models` slate. Without this, the first test that
+    hits an unknown model would silence the warning in every later
+    test, masking regressions in the new warn-once path."""
+    usage_module._warned_unknown_models.clear()
+    yield
+    usage_module._warned_unknown_models.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +87,90 @@ class TestEstimateCost:
     def test_zero_tokens(self):
         cost = estimate_cost("claude-sonnet-4-5-20250929")
         assert cost == 0.0
+
+    # ---- Alias keys (M1 — close the dated-vs-alias mismatch) ----
+
+    def test_alias_opus_4_6_prices_at_opus_rate(self):
+        """The canonical alias must price at Opus rates ($5/$25), not
+        Sonnet's $3/$15 — the silent-fallback bug M1 closes."""
+        cost = estimate_cost("claude-opus-4-6", input_tokens=1_000_000)
+        assert abs(cost - 5.00) < 1e-8
+
+    def test_alias_sonnet_4_6_prices_at_sonnet_rate(self):
+        cost = estimate_cost("claude-sonnet-4-6", output_tokens=1_000_000)
+        assert abs(cost - 15.00) < 1e-8
+
+    def test_alias_opus_4_8_prices_at_opus_rate(self):
+        cost = estimate_cost("claude-opus-4-8", input_tokens=1_000_000)
+        assert abs(cost - 5.00) < 1e-8
+
+    def test_alias_fable_5_prices_at_fable_rate(self):
+        cost = estimate_cost("claude-fable-5", output_tokens=1_000_000)
+        assert abs(cost - 50.00) < 1e-8
+
+    def test_alias_haiku_4_5_prices_at_haiku_rate(self):
+        cost = estimate_cost("claude-haiku-4-5", input_tokens=1_000_000)
+        assert abs(cost - 1.00) < 1e-8
+
+    # ---- Loud-but-debounced fallback (M1 scope item 2) ----
+
+    def test_unknown_model_logs_warning_once_per_process(self, caplog):
+        """The first call for an unknown model must log a WARNING;
+        subsequent calls for the SAME model must be silent. This is the
+        contract that lets daemon agents (which call estimate_cost on
+        every turn) not spam the log."""
+        import logging
+        with caplog.at_level(logging.WARNING, logger="agora.core.usage"):
+            estimate_cost("claude-opus-9", input_tokens=1000)
+            estimate_cost("claude-opus-9", input_tokens=2000)
+        warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING
+            and "claude-opus-9" in r.getMessage()
+        ]
+        assert len(warnings) == 1, (
+            f"expected exactly one warning for claude-opus-9, got "
+            f"{len(warnings)}: {[w.getMessage() for w in warnings]}"
+        )
+
+    def test_unknown_model_different_names_each_warn_once(self, caplog):
+        """Each distinct unknown model name gets its own warning the
+        first time it is seen — the debounce is per-name, not global."""
+        import logging
+        with caplog.at_level(logging.WARNING, logger="agora.core.usage"):
+            estimate_cost("future-model-a", input_tokens=1000)
+            estimate_cost("future-model-b", input_tokens=1000)
+            estimate_cost("future-model-a", input_tokens=1000)  # repeat
+        msgs = [
+            r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING
+        ]
+        a_msgs = [m for m in msgs if "future-model-a" in m]
+        b_msgs = [m for m in msgs if "future-model-b" in m]
+        assert len(a_msgs) == 1, f"future-model-a logged {len(a_msgs)}× — expected 1"
+        assert len(b_msgs) == 1, f"future-model-b logged {len(b_msgs)}× — expected 1"
+
+    def test_unknown_model_still_returns_fallback_cost(self):
+        """The warning is informational — the cost computation must
+        still complete using DEFAULT_PRICING (Sonnet 4.5 rates)."""
+        cost = estimate_cost(
+            "claude-opus-9", input_tokens=1000, output_tokens=500,
+        )
+        assert abs(cost - 0.0105) < 1e-8  # Same math as Sonnet fallback
+
+    def test_empty_model_string_does_not_warn(self, caplog):
+        """An empty model string (the runtime's ``model or ""`` default)
+        is not an interesting fallback signal — don't warn for it.
+        Without this guard the daemon's startup probes (which can fire
+        before model resolution) would spam an unhelpful warning."""
+        import logging
+        with caplog.at_level(logging.WARNING, logger="agora.core.usage"):
+            estimate_cost("", input_tokens=1000)
+        warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING
+        ]
+        assert warnings == []
 
 
 # ---------------------------------------------------------------------------
