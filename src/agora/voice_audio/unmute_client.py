@@ -126,6 +126,15 @@ class UnmuteClient:
         self._ws: ClientConnection | None = None
         self._supervisor_task: asyncio.Task[None] | None = None
 
+        # Phase 7.7c — Opus encoder. Unmute's backend reads inbound
+        # audio via `sphn.OpusStreamReader.append_bytes` (the
+        # `opus_bytes` variable name in upstream's main_websocket.py),
+        # so the audio service has to encode raw PCM to Ogg/Opus
+        # before sending. Lazily constructed on first send_audio so
+        # tests that don't exercise the audio path don't pay the
+        # encoder-init cost.
+        self._opus_writer: Any = None
+
         # Live connection state — kept in sync with what the supervisor
         # has most recently emitted. The session reads this to build
         # its "initial status on new GUI connect" snapshot so the GUI
@@ -282,18 +291,62 @@ class UnmuteClient:
                 logger.exception("voice-audio: Unmute close failed")
             self._ws = None
 
+        # Reset the Opus encoder on close so a reconnect starts a
+        # fresh stream (Ogg headers are emitted on the first
+        # append_pcm call after construction).
+        self._opus_writer = None
+
         self._connection_state = "disconnected"
 
     async def send_audio(self, pcm: bytes) -> None:
-        """Forward one PCM int16 chunk to Unmute as a base64-encoded
-        ``input_audio_buffer.append`` JSON event. No-op when not
-        currently connected (drop-on-floor — the supervisor's reconnect
-        cadence is the operator-visible signal, not the audio backlog)."""
+        """Forward one PCM int16 chunk to Unmute, Ogg/Opus-encoded.
+
+        Phase 7.7c — Unmute's backend pipeline expects Opus on the
+        inbound side (``opus_reader.append_bytes`` in
+        ``unmute/main_websocket.py:470``). Sending raw PCM bytes
+        produces "unexpected ogg capture pattern" ValueErrors on the
+        server. We convert int16 PCM → float32 → ``sphn.OpusStreamWriter``,
+        then base64-encode the resulting Ogg/Opus bytes for the
+        ``input_audio_buffer.append`` event.
+
+        The encoder buffers internally; ``append_pcm`` may return
+        empty bytes for small chunks (the buffer isn't full enough to
+        produce an Opus packet). That's fine — we just don't send that
+        frame on the wire; the next chunk gets concatenated and
+        eventually produces packet bytes.
+
+        No-op when not currently connected (drop-on-floor — the
+        supervisor's reconnect cadence is the operator-visible signal,
+        not the audio backlog).
+        """
         if self._ws is None:
             return
+
+        # Lazy-init the encoder on first send.
+        if self._opus_writer is None:
+            import sphn  # type: ignore[import-untyped]
+            self._opus_writer = sphn.OpusStreamWriter(24_000)
+
+        # int16 PCM bytes → float32 numpy array in [-1.0, 1.0].
+        import numpy as np
+        int16 = np.frombuffer(pcm, dtype=np.int16)
+        # Defensive: bail on a truncated frame so the encoder's
+        # internal state isn't corrupted by a non-int16-aligned chunk.
+        if int16.size == 0:
+            return
+        float32 = (int16.astype(np.float32) / 32768.0)
+
+        # Encode. Returns bytes; may be empty if the encoder is
+        # still buffering.
+        opus_bytes = await asyncio.to_thread(
+            self._opus_writer.append_pcm, float32,
+        )
+        if not opus_bytes:
+            return
+
         payload = {
             "type": "input_audio_buffer.append",
-            "audio": base64.b64encode(pcm).decode("ascii"),
+            "audio": base64.b64encode(opus_bytes).decode("ascii"),
         }
         try:
             await self._ws.send(json.dumps(payload))

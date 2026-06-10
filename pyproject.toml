@@ -30,6 +30,9 @@ dependencies = [
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",
     "websockets>=12.0",
+    # Phase 7.7c — Opus encoding for the Unmute audio path. Mirrors
+    # upstream's sphn-based OpusStreamReader on the backend side.
+    "sphn>=0.1",
 ]
 
 [project.optional-dependencies]

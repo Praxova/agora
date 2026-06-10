@@ -1138,17 +1138,30 @@ class TestUnmuteClientSpeakingEdges:
 class TestUnmuteClientAudioFraming:
 
     @pytest.mark.asyncio
-    async def test_send_audio_base64_encodes_pcm(self, uc_fixture):
+    async def test_send_audio_encodes_pcm_to_opus(self, uc_fixture):
+        """Phase 7.7c — send_audio now encodes PCM int16 → Opus before
+        base64-wrapping. A small chunk may produce zero opus bytes
+        (encoder buffering), so feed enough samples for the encoder
+        to emit at least one packet."""
         ws = _FakeWebSocket()
         uc_fixture.queue_ws(ws)
         await uc_fixture.client.connect("a", "v")
-        ws.sent.clear()  # drop session.update from the assertion target
-        pcm = b"\x01\x02\x03\x04"
+        ws.sent.clear()
+        # 4800 int16 samples = 200 ms at 24 kHz — plenty for the
+        # Opus encoder to flush at least one packet (Opus frames
+        # are typically 20 ms each).
+        import numpy as np
+        pcm = (np.random.randn(4800) * 1000).astype(np.int16).tobytes()
         await uc_fixture.client.send_audio(pcm)
-        assert ws.sent, "expected an audio frame"
+        assert ws.sent, "expected at least one audio frame after Opus encoding"
         payload = json.loads(ws.sent[0])
         assert payload["type"] == "input_audio_buffer.append"
-        assert payload["audio"] == base64.b64encode(pcm).decode("ascii")
+        # Decode the base64 and verify it's Ogg/Opus framed (starts
+        # with the "OggS" magic that Unmute's backend looks for).
+        audio_bytes = base64.b64decode(payload["audio"])
+        assert audio_bytes[:4] == b"OggS", (
+            f"expected Ogg magic; got {audio_bytes[:4]!r}"
+        )
         await uc_fixture.client.close()
 
     @pytest.mark.asyncio
