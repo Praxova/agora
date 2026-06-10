@@ -48,3 +48,6 @@ htmlcov/
 
 # Phase 7.7c E2E + compliance + stress reports — operator-generated
 tests/integration/reports/
+
+# Voice-stack secrets — per-operator HF token + optional overrides
+.env.voice_stack

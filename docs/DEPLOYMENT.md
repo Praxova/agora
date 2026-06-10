@@ -694,25 +694,36 @@ docker compose up -d
 # 2. Prepare upstream Unmute clone (one-time)
 git clone https://github.com/kyutai-labs/unmute.git ~/unmute
 git -C ~/unmute checkout 4f1e394b6c2e3bad9fd0ad2d58a8c99e1dfa5b8f
-export AGORA_UNMUTE_REPO_DIR=~/unmute
+
+# 2a. One-time secrets — create .env.voice_stack at repo root
+#     with your HuggingFace token (and any overrides). The file is
+#     gitignored; never check it in.
+cat > .env.voice_stack <<'ENVEOF'
 export HUGGING_FACE_HUB_TOKEN=hf_...   # from your HF account
+ENVEOF
+
+# 2b. Source the env helper. Reads .env.voice_stack + applies sensible
+#     defaults for AGORA_UNMUTE_REPO_DIR, AGORA_VOICE_SHIM_API_KEY,
+#     AGORA_DEFAULT_AGENT_ID. Run this in EVERY shell that needs to
+#     drive `docker compose -f docker-compose.unmute.yml` or
+#     `agora voice-shim`.
+source scripts/voice_stack_env.sh
 
 # 3. Voice shim — native on the host (separate terminal or tmux pane).
-#    Bind to 0.0.0.0 so the Unmute container can reach it via
-#    host.docker.internal:host-gateway. Non-loopback bind requires
-#    AGORA_VOICE_SHIM_API_KEY to be set (loopback-safety check); any
-#    string works for single-workstation dev.
+#    Source the env helper FIRST in that shell so AGORA_VOICE_SHIM_API_KEY
+#    is set. Bind to 0.0.0.0 so the Unmute container can reach it via
+#    host.docker.internal:host-gateway.
 #
-#    Phase 7.7a: the SAME env var is also consumed by docker-compose.unmute.yml
-#    (it's injected into unmute-backend as KYUTAI_LLM_API_KEY so Unmute's
-#    OpenAI client sends it as Bearer on every call to the shim). One
-#    export, both sides authenticate. The compose `:?` gate refuses to
-#    start without it.
-export AGORA_VOICE_SHIM_API_KEY=dev-only-not-real-secret
+#    Phase 7.7a: the same AGORA_VOICE_SHIM_API_KEY is also injected
+#    into unmute-backend as KYUTAI_LLM_API_KEY (Bearer for outbound
+#    LLM calls). One export, both sides authenticate.
+source scripts/voice_stack_env.sh
 agora voice-shim --host 0.0.0.0
 
 # 4. Unmute stack — first run builds the images (~10–20 min).
-#    AGORA_VOICE_SHIM_API_KEY from step 3 must be in this shell.
+#    Source the env helper here too so AGORA_VOICE_SHIM_API_KEY +
+#    AGORA_UNMUTE_REPO_DIR + HUGGING_FACE_HUB_TOKEN are set.
+source scripts/voice_stack_env.sh
 docker compose -f docker-compose.unmute.yml up -d
 
 # 5. Verify
