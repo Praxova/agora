@@ -305,11 +305,26 @@ def attach_pcm_replayer(server: Any, pcm: bytes) -> None:
     so the existing audio pump (and any timing-sensitive consumers)
     sees the same shape they'd see from a live mic.
 
+    Phase 7.7c — after the WAV ends, the replayer also pushes ~1.5 s
+    of silence. Unmute's server-side VAD only emits
+    ``input_audio_buffer.speech_stopped`` (which the audio service
+    translates into ``transcript(final=True)``) when it sees a
+    silence gap. Without trailing silence the WAV looks like an
+    ongoing utterance and VAD never fires. Mirrors the trailing-zeros
+    pattern in upstream's
+    ``scripts/example_websocket_client.py:send_messages``.
+
     The replayer is one-shot: subsequent ``start`` commands re-use
     the live mic path (if any). For multi-turn replay, wrap a fresh
     ``attach_pcm_replayer`` call around each session start.
     """
     session = server._session
+
+    # 1.5 s of trailing silence (24 kHz mono int16) — comfortably
+    # above the default OpenAI-Realtime silence_duration_ms of 500 ms,
+    # so the VAD has plenty of margin to declare speech-stopped.
+    _SILENCE_TAIL_BYTES = int(1.5 * 24_000 * 2)
+    _silence_tail = b"\x00" * _SILENCE_TAIL_BYTES
 
     async def _replay() -> None:
         await asyncio.sleep(_REPLAY_BLOCK_INTERVAL_S)  # let pump arm
@@ -324,9 +339,24 @@ def attach_pcm_replayer(server: Any, pcm: bytes) -> None:
                 return
             await asyncio.sleep(_REPLAY_BLOCK_INTERVAL_S)
         logger.info(
-            "voice-audio: PCM replay complete (%d bytes pushed)",
-            pos,
+            "voice-audio: PCM replay complete (%d bytes pushed); "
+            "appending %d bytes of silence to trigger VAD speech-stopped",
+            pos, _SILENCE_TAIL_BYTES,
         )
+        # Now push silence chunks at the same cadence so VAD fires.
+        spos = 0
+        while spos < _SILENCE_TAIL_BYTES:
+            chunk = _silence_tail[spos:spos + _REPLAY_BLOCK_BYTES]
+            spos += _REPLAY_BLOCK_BYTES
+            try:
+                session.audio_io._input_queue.put_nowait(chunk)
+            except Exception:
+                logger.exception(
+                    "voice-audio: silence-tail put_nowait failed"
+                )
+                return
+            await asyncio.sleep(_REPLAY_BLOCK_INTERVAL_S)
+        logger.info("voice-audio: silence tail complete")
 
     armed = {"done": False}
     original_handle_start = session.handle_start
