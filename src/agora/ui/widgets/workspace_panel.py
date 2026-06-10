@@ -639,13 +639,17 @@ class SettingsTab(QWidget):
 
         self._tokens_spin.setValue(config.max_tokens)
 
-        # Voice
-        voice_idx = self._voice_combo.findData(config.voice)
+        # Voice — Phase 7.7b: VoiceConfig sub-model. The combo edits
+        # the Kokoro `default_voice` field; `unmute_voice`, `mode`,
+        # and `ack_required` aren't surfaced in this panel yet (post-
+        # Phase-7 backlog: per-agent Kyutai voice picker UI).
+        kokoro_voice = config.voice.default_voice
+        voice_idx = self._voice_combo.findData(kokoro_voice)
         if voice_idx >= 0:
             self._voice_combo.setCurrentIndex(voice_idx)
         else:
             # Custom voice not in preset list — add and select it
-            self._voice_combo.addItem(f"[{config.voice}]", config.voice)
+            self._voice_combo.addItem(f"[{kokoro_voice}]", kokoro_voice)
             self._voice_combo.setCurrentIndex(self._voice_combo.count() - 1)
 
         # Capabilities
@@ -874,6 +878,11 @@ class SettingsTab(QWidget):
             if not voice:
                 voice = "af_heart"
 
+            # Phase 7.7b: preserve the existing VoiceConfig sub-model;
+            # only the Kokoro `default_voice` is editable here.
+            new_voice_config = self._config.voice.model_copy(
+                update={"default_voice": voice},
+            )
             new_config = AgentConfig(
                 agent_id=self._agent_id,
                 name=self._name_edit.text().strip(),
@@ -883,7 +892,7 @@ class SettingsTab(QWidget):
                 system_prompt=self._config.system_prompt,  # preserved
                 model=self._model_combo.currentData(),
                 max_tokens=self._tokens_spin.value(),
-                voice=voice,
+                voice=new_voice_config,
                 mcp_servers=mcp_servers,
             )
         except Exception as e:
@@ -928,7 +937,7 @@ class SettingsTab(QWidget):
             )
             self.config_saved.emit(self._agent_id)
             logger.info("Config saved and reloaded for %s", self._agent_id)
-        except Exception as e:
+        except Exception:
             logger.exception("Failed to save config for %s", self._agent_id)
             self._save_btn.setText("❌ Save Failed")
             from PySide6.QtCore import QTimer

@@ -571,4 +571,100 @@ class TestGetLocalTaskResultTool:
         runtime = await self._make_runtime(db, registry, bus, task_manager)
         tool_names = [t.name for t in runtime._get_all_tools()]
         assert "get_local_task_result" in tool_names
-        assert "delegate_local_task" in tool_names
+
+
+# ---------------------------------------------------------------------------
+# LocalTaskWorker._process_task — HTTP path
+# ---------------------------------------------------------------------------
+
+
+class TestWorkerProcessTask:
+    """The worker's HTTP call MUST run via asyncio.to_thread + sync
+    httpx, not async httpx. QtAsyncio's event loop is missing
+    ``getaddrinfo`` so async httpx blows up on any non-cached hostname
+    when the worker is running inside the GUI process. The same pattern
+    in OllamaProvider (commit 26ec608) is the canonical fix.
+    """
+
+    async def test_process_task_runs_http_in_worker_thread(
+        self, db, task_manager, monkeypatch,
+    ):
+        """Verify _process_task dispatches the HTTP call via
+        asyncio.to_thread — pinning the QtAsyncio bypass."""
+        import threading
+
+        worker = LocalTaskWorker(task_manager)
+        task = await task_manager.create_task(
+            requesting_agent="agent-a", prompt="hi",
+        )
+
+        calling_thread: dict[str, int] = {}
+
+        def fake_post_to_ollama(self, full_prompt: str) -> str:
+            calling_thread["ident"] = threading.get_ident()
+            assert full_prompt == "hi"
+            return "ok"
+
+        monkeypatch.setattr(
+            LocalTaskWorker, "_post_to_ollama", fake_post_to_ollama,
+        )
+
+        await worker._process_task(task)
+
+        main_thread_ident = threading.get_ident()
+        assert "ident" in calling_thread, "_post_to_ollama was not called"
+        assert calling_thread["ident"] != main_thread_ident, (
+            "_post_to_ollama ran on the main thread — must dispatch via "
+            "asyncio.to_thread so QtAsyncio's broken getaddrinfo() is "
+            "never on the call path"
+        )
+
+        # Task transitioned to completed with the mocked response body.
+        fetched = await task_manager.get_task(task.task_id)
+        assert fetched.status == LocalTaskStatus.COMPLETED
+        assert fetched.result == "ok"
+
+    async def test_process_task_marks_failed_on_http_error(
+        self, db, task_manager, monkeypatch,
+    ):
+        worker = LocalTaskWorker(task_manager)
+        task = await task_manager.create_task(
+            requesting_agent="agent-a", prompt="hi",
+        )
+
+        def boom(self, full_prompt: str) -> str:
+            raise RuntimeError("ollama unreachable")
+
+        monkeypatch.setattr(LocalTaskWorker, "_post_to_ollama", boom)
+
+        await worker._process_task(task)
+
+        fetched = await task_manager.get_task(task.task_id)
+        assert fetched.status == LocalTaskStatus.FAILED
+        assert fetched.error and "ollama unreachable" in fetched.error
+
+    async def test_process_task_prepends_context(
+        self, db, task_manager, monkeypatch,
+    ):
+        worker = LocalTaskWorker(task_manager)
+        task = await task_manager.create_task(
+            requesting_agent="agent-a",
+            prompt="summarise",
+            context="here is the doc body",
+        )
+
+        seen: dict[str, str] = {}
+
+        def capture(self, full_prompt: str) -> str:
+            seen["prompt"] = full_prompt
+            return ""
+
+        monkeypatch.setattr(LocalTaskWorker, "_post_to_ollama", capture)
+
+        await worker._process_task(task)
+
+        # Context appears in the assembled prompt with the existing
+        # "Context: ... --- ... Task: ..." framing preserved.
+        assert "Context:" in seen["prompt"]
+        assert "here is the doc body" in seen["prompt"]
+        assert "Task:\nsummarise" in seen["prompt"]

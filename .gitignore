@@ -22,6 +22,13 @@ venv/
 # everything runtime — never checked in).
 data/
 
+# Live operator-customised adapter configs — contain deployment-
+# specific identifiers (mailbox addresses, Discord channel snowflakes,
+# MCP endpoint paths). Only the *.yaml.example templates are tracked;
+# operators copy + fill in locally.
+config/adapters/*.yaml
+!config/adapters/*.yaml.example
+
 # Environment
 .env
 .env.local
@@ -38,3 +45,9 @@ htmlcov/
 
 # Logs
 *.log
+
+# Phase 7.7c E2E + compliance + stress reports — operator-generated
+tests/integration/reports/
+
+# Voice-stack secrets — per-operator HF token + optional overrides
+.env.voice_stack

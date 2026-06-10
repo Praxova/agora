@@ -1,7 +1,7 @@
 # Agora — development shortcuts
 # Usage: make test, make lint, make chat, etc.
 
-.PHONY: test lint type-check clean chat status
+.PHONY: test test-quick test-integration lint lint-fix type-check clean chat status agents bus reinstall voice-compliance voice-stress
 
 # Override PYTHONPATH to avoid ROS plugin conflicts
 export PYTHONPATH :=
@@ -11,6 +11,21 @@ test:
 
 test-quick:
 	cd /home/alton/projects/agora && .venv/bin/python -m pytest tests/ -q
+
+# Phase 7.7c — live-stack integration tests. Requires Postgres + voice
+# shim + Unmute Docker stack to be up. The PYTHONPATH empty-assignment
+# at the top of this Makefile clears ROS's Python 3.10 site-packages
+# leak from /opt/ros/humble so the pytest plugin loader doesn't trip
+# on incompatible hooks (cf. `pyproject.toml` addopts).
+test-integration:
+	cd /home/alton/projects/agora && \
+		.venv/bin/python -m pytest tests/integration -m integration -v $(ARGS)
+
+voice-compliance:
+	cd /home/alton/projects/agora && .venv/bin/python scripts/voice_compliance.py
+
+voice-stress:
+	cd /home/alton/projects/agora && .venv/bin/python scripts/voice_stress.py
 
 lint:
 	cd /home/alton/projects/agora && .venv/bin/python -m ruff check src/ tests/

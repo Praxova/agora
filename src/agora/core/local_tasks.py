@@ -489,6 +489,30 @@ class LocalTaskWorker:
                 logger.exception("Worker poll loop error")
                 await asyncio.sleep(self.poll_interval * 2)
 
+    def _post_to_ollama(self, full_prompt: str) -> str:
+        """Sync HTTP call to Ollama. Runs in a worker thread.
+
+        QtAsyncio's event loop does not implement ``getaddrinfo()`` (and
+        a handful of other socket APIs), so calling httpx's *async*
+        client from the GUI's main loop raises NotImplementedError on
+        any non-cached hostname lookup. Same workaround pattern as
+        ``OllamaProvider`` and the three subsystems flagged in
+        CLAUDE.md's QtAsyncio Critical Pattern section: use the sync
+        client and dispatch from a worker thread.
+        """
+        with httpx.Client(timeout=300.0) as client:
+            resp = client.post(
+                f"{self.endpoint}/api/generate",
+                json={
+                    "model": self.model,
+                    "prompt": full_prompt,
+                    "stream": False,
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return str(data.get("response", ""))
+
     async def _process_task(self, task: LocalTask) -> None:
         """Send task prompt to Ollama and write the result back."""
         await self.task_manager.claim_task(task.task_id, self.model)
@@ -499,19 +523,11 @@ class LocalTaskWorker:
             full_prompt = f"Context:\n{task.context}\n\n---\n\nTask:\n{task.prompt}"
 
         try:
-            async with httpx.AsyncClient(timeout=300.0) as client:
-                resp = await client.post(
-                    f"{self.endpoint}/api/generate",
-                    json={
-                        "model": self.model,
-                        "prompt": full_prompt,
-                        "stream": False,
-                    },
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                result = data.get("response", "")
-
+            # Sync httpx in a worker thread — see _post_to_ollama
+            # docstring for the QtAsyncio rationale.
+            result = await asyncio.to_thread(
+                self._post_to_ollama, full_prompt,
+            )
             await self.task_manager.complete_task(task.task_id, result)
         except Exception as exc:
             error_msg = f"{type(exc).__name__}: {exc}"

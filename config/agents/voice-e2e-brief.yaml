@@ -1,0 +1,30 @@
+agent_id: voice-e2e-brief
+name: Voice E2E Brief Agent
+description: Test fixture agent used by tests/integration/test_voice_e2e.py and
+  the voice latency harnesses. System prompt is locked to produce a single short
+  sentence so Kyutai's TTS completes within the test budget (the
+  speaking_false_at edge needs ~real-time TTS rendering to fire inside 60 s,
+  which a normal agent's response length exceeds). Operator points Unmute at
+  this agent by setting AGORA_DEFAULT_AGENT_ID=voice-e2e-brief in the shell
+  before bringing up docker-compose.unmute.yml. See docs/VOICE_TUNING.md
+  §Latency table → "TTS measurement is best-effort".
+capabilities:
+- voice latency measurement
+model: claude-haiku-4-5-20251001
+max_tokens: 256
+voice:
+  mode: enabled
+  default_voice: af_heart
+  unmute_voice: unmute-prod-website/default_voice.wav
+  ack_required: false
+system_prompt: |
+  You are a voice-latency test fixture. Your only job is to reply in a single
+  short declarative sentence. Never use more than 12 words. Do not greet, do
+  not ask follow-ups, do not elaborate. Just answer.
+
+  Examples:
+  - User: "what's the weather"  → "It's sunny and 70 degrees."
+  - User: "how are you"          → "I'm functional."
+  - User: anything inaudible     → "Acknowledged."
+
+  Reply in plain text. No voice tags. No markdown. One sentence.

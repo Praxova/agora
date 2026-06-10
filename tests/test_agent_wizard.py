@@ -7,15 +7,11 @@ without requiring a running Qt event loop for most cases.
 from __future__ import annotations
 
 import re
-from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
 
-from agora.core.models import AgentConfig
-from agora.ui.widgets.agent_wizard import AddAgentWizard, DeleteAgentDialog
-
+from agora.core.models import AgentConfig, VoiceConfig
 
 # ── AgentConfig building tests ──────────────────────────────────────
 
@@ -35,7 +31,9 @@ class TestAgentConfigBuilding:
         assert config.model == "claude-sonnet-4-5-20250929"
         assert config.max_tokens == 4096
         assert config.runtime_type == "messages"
-        assert config.voice == "af_heart"
+        # Phase 7.7b: AgentConfig.voice is a VoiceConfig sub-model;
+        # the Kokoro voice lives at .default_voice.
+        assert config.voice.default_voice == "af_heart"
         assert config.mcp_servers == []
 
 
@@ -67,12 +65,13 @@ class TestAgentConfigBuilding:
             system_prompt="You are the marketing manager.",
             model="claude-haiku-4-5-20251001",
             max_tokens=2048,
-            voice="am_adam",
+            # Phase 7.7b: voice is now a VoiceConfig sub-model.
+            voice=VoiceConfig(default_voice="am_adam"),
             runtime_type="messages",
             mcp_servers=[],
         )
         assert config.model == "claude-haiku-4-5-20251001"
-        assert config.voice == "am_adam"
+        assert config.voice.default_voice == "am_adam"
         assert len(config.capabilities) == 3
         assert len(config.can_provide_artifacts) == 2
 
@@ -162,7 +161,7 @@ class TestConfigRoundTrip:
             system_prompt="You test things.",
             model="claude-haiku-4-5-20251001",
             max_tokens=2048,
-            voice="am_michael",
+            voice=VoiceConfig(default_voice="am_michael"),
             runtime_type="code",
             working_directory="/tmp/test",
             venv_path="/tmp/test/.venv",
@@ -203,6 +202,10 @@ class TestWizardDataCollection:
             "system_prompt": "You are a test agent created by the wizard.",
         }
 
+        # Phase 7.7b: the wizard's raw `voice` key is still a plain
+        # string (the Kokoro voice picker yields strings); the
+        # AddAgentWizard wraps it in VoiceConfig before constructing
+        # the AgentConfig. Simulate that wrapping here.
         config = AgentConfig(
             agent_id=data["agent_id"],
             name=data["name"],
@@ -214,7 +217,7 @@ class TestWizardDataCollection:
             runtime_type=data["runtime_type"],
             working_directory=data["working_directory"],
             venv_path=data["venv_path"],
-            voice=data["voice"],
+            voice=VoiceConfig(default_voice=data["voice"]),
             system_prompt=data["system_prompt"],
             mcp_servers=[],
         )
@@ -241,7 +244,13 @@ class TestWizardDataCollection:
             "system_prompt": "You write code.",
         }
 
-        config = AgentConfig(**data, mcp_servers=[])
+        # Phase 7.7b: same wrap-in-VoiceConfig dance as the other
+        # wizard tests.
+        config = AgentConfig(
+            **{k: v for k, v in data.items() if k != "voice"},
+            voice=VoiceConfig(default_voice=data["voice"]),
+            mcp_servers=[],
+        )
         assert config.runtime_type == "code"
         assert config.working_directory == "/home/alton/projects/myproject"
         assert config.max_tokens == 8192

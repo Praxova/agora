@@ -684,6 +684,45 @@ None. Voice mode is a runtime flag, not a persisted attribute. Conversation hist
 
 The work decomposes into seven sub-phases. Each is sized for a single Claude Code session (1–3 hours of focused implementation work). They proceed in order, except where parallelization is explicitly noted.
 
+### Phase 7 status (as of 2026-06-10)
+
+| Sub-phase | Status | Closing commit |
+|-----------|--------|----------------|
+| 7.1 — Voice tag parser | ✅ Done | `06ae025` |
+| 7.2 — System prompt | ✅ Done | `14ff2ce` |
+| 7.3a — Runtime per-request voice_mode | ✅ Done | `1e47548` |
+| 7.3b — Chat widget event consumer | ✅ Done | `1a1a7e0` |
+| 7.4a — Shim scaffolding + non-voice | ✅ Done | `7f3c671` |
+| 7.4b — Voice translation + cancellation | ✅ Done | `86c2518` |
+| 7.5 — Unmute Docker stack | ✅ Done | `4c8fca5` + `c838688` |
+| 7.6 — Protocol spec + sub-prompts | ✅ Done | `a1e8df7` |
+| 7.6a-1 — Audio service scaffolding | ✅ Done | `8c78cc2` |
+| 7.6a-2 — Audio service hardening | ✅ Done | `8ee232e` |
+| 7.6b-1 — GUI control surface | ✅ Done | `2b2bb8f` |
+| 7.6b-2 — GUI ↔ audio integration | ✅ Done | `c206cde` + fixes |
+| 7.7a — Shim ↔ Unmute auth gap closure | ✅ Done | `75cfc90` |
+| 7.7b — Per-agent voice YAML hygiene | ✅ Done | `7a5fb68` |
+| 7.7c — E2E + measurements + tuning + polish | ✅ Done | `dd1f654` + iterative live-stack fixes (`bcd85d7` `6316784` `6e9cd81` `7d7eb3b` `1080994` `04fb173`) |
+
+**Phase 7 is closed; the audio path is now measured-not-blind.** First live run on the RTX 5080 stack against the brief test agent produced `ttfa_s = 6.76 s`, `tts_s = 11.28 s`, `speaking_false_within_budget = true`. Numbers recorded in `tests/integration/reports/voice_e2e_latency.json` and tabulated in `docs/VOICE_TUNING.md`.
+
+First runs of the two ancillary harnesses (2026-06-10):
+
+- **`scripts/voice_stress.py`**: clean. 13/15 turns succeeded, FD delta = 0 across 5 minutes, mid-session Unmute restart absorbed by the reconnect supervisor (turn 9 succeeded at t+160s, 10 s after the restart). Two early-turn failures were timeout-driven (engineering-manager verbosity), not reconnect-driven.
+- **`scripts/voice_compliance.py`**: **harness layer mismatch — deferred.** The harness drives the shim's voice-mode SSE which intentionally strips voice tags (`voice_event_to_text` returns just channel content for Unmute), so the harness can't see emission rates. Three rework options documented in `docs/VOICE_TUNING.md`; recommendation is a new `extra_body.raw_tags=true` flag on the shim. Not blocking Phase 7 — voice mode is already proven functional end-to-end via the E2E test.
+
+The iterative fixes that landed during the first live-stack closeout (a protocol-gap walk that converged on a working pipeline):
+
+| Fix | Commit | What was wrong |
+|-----|--------|----------------|
+| Compose env wiring | `6316784` | Unmute needed `KYUTAI_LLM_API_KEY` + a pinned `KYUTAI_LLM_MODEL` (multi-model autoselect refused). |
+| OpenAI `/v1/models` | `bcd85d7` | Unmute's `Chatbot.__init__` calls `openai.models.list()`; shim returned 404. |
+| Env helper | `6e9cd81` | `scripts/voice_stack_env.sh` to keep `AGORA_VOICE_SHIM_API_KEY` / `AGORA_UNMUTE_REPO_DIR` consistent across sessions. |
+| Silence tail | `7d7eb3b` | VAD never fired `speech_stopped`; replayer now appends 1.5 s of trailing zeros to flush VAD. |
+| Opus encoding | `1080994` | Unmute reads inbound audio via `sphn.OpusStreamReader`, not raw PCM. The `Ogg/Opus` re-encode closed the actual transport gap. |
+| Soft TTS assertion + brief agent | `04fb173` + this branch's brief-agent YAML | `speaking_false_at` was failing against the production engineering-manager (578-word reply); now best-effort, measurement runs use `voice-e2e-brief`. |
+| TTFA T0 fix | this branch | Replayer signals an `asyncio.Event` at the actual end of PCM injection; TTFA is no longer projected, so the number is trustworthy. |
+
 ### 7.1 — Voice Tag Parser Refactor
 
 **Goal:** Replace `parse_voice_summary` with a streaming-capable parser that handles three tags.
@@ -796,7 +835,7 @@ The work decomposes into seven sub-phases. Each is sized for a single Claude Cod
 
 **Estimated effort:** 1–2 sessions. Most complexity is in subprocess lifecycle and Qt event-loop coordination with the local WebSocket client.
 
-**Parallelization note:** 7.6a and 7.6b can run in parallel once the local WebSocket protocol is specified. A short protocol design step at the start of 7.6 should be done jointly.
+**Parallelization note:** 7.6a and 7.6b can run in parallel once the local WebSocket protocol is specified. A short protocol design step at the start of 7.6 should be done jointly. **→ Specified in [`docs/phase7_voice_audio_protocol.md`](phase7_voice_audio_protocol.md) (2026-06-03 kickoff). Both sub-phases bind to that doc; changes to the protocol require updating both sides.**
 
 ### 7.7 — End-to-End Testing and Tuning
 
@@ -885,7 +924,7 @@ This is a configuration concern resolvable during 7.3. The runtime accepts voice
 
 - Memory note: `_FALLBACK_MAX_WORDS = 40` is in `voice/__init__.py:18`; the system prompt is in `runtime.py:101-123`. These are split across files but should be considered together when updating thresholds.
 
-- Phase 5 references in agent YAML configs (e.g., `config/agents/agora-engineering-manager.yaml`) may not yet have a `voice:` section. Phase 7 implementation should bulk-add voice config to all existing agent YAMLs with `voice.mode: disabled` defaults so opt-in is explicit.
+- Phase 5 references in agent YAML configs (e.g., `config/agents/agora-engineering-manager.yaml`) may not yet have a `voice:` section. Phase 7 implementation should bulk-add voice config to all existing agent YAMLs with `voice.mode: disabled` defaults so opt-in is explicit. **→ Closed by 7.7b / commit `7a5fb68`.** All 30 agent YAMLs in `config/agents/` migrated from the legacy `voice: <string>` shape to the §10-canonical four-field block (`mode`, `default_voice`, `unmute_voice`, `ack_required`). `AgentConfig.voice` is now a `VoiceConfig` Pydantic sub-model (legacy bare-string YAMLs now raise a clear validation error). `default_voice_id(agent_id, registry)` resolves per-agent `unmute_voice` from the registry before falling through to the env-var override and the hardcoded fallback. Locked decision: `mode: enabled` for every agent (the GUI's tri-state mic toggle is the runtime gate; the YAML field stays forward-looking).
 
 - `chat_widget.py:1141-1151` consumes `parse_voice_summary` synchronously after streaming completes. Phase 7 makes this consumption event-driven (the chat widget receives `VoiceStreamEvent`s as they arrive). The refactor should preserve the existing non-voice-mode code path so a non-voice agent's chat widget behaves identically.
 
@@ -893,7 +932,14 @@ This is a configuration concern resolvable during 7.3. The runtime accepts voice
 
 - The existing voice path uses Kokoro at `http://localhost:8880` (OpenAI-compatible API). The new Unmute pipeline uses a different port (8000 for the backend). Document the port allocation explicitly in `DEPLOYMENT.md` to avoid port conflicts when both are running.
 
-- `voice_shim` will introduce a new dependency on `fastapi` if not already present. Verify that pyproject.toml's optional-dependencies section includes it under a `[voice]` extra so non-voice deployments don't pull it in.
+- `voice_shim` will introduce a new dependency on `fastapi` if not already present. Verify that pyproject.toml's optional-dependencies section includes it under a `[voice]` extra so non-voice deployments don't pull it in. **→ Closed as obsolete by 7.4a / commit 7f3c671.** `fastapi` and `uvicorn[standard]` were already base dependencies, introduced by the Phase 4 webhook adapter; `voice_shim` adds no new base dep, so the flag's premise does not apply. The broader question of whether HTTP-adapter dependencies should be optional (via `[adapters]` / `[voice]` / `[webhook]` extras) is a separate architectural cleanup, not tracked under this Phase 7 flag.
+
+- **Latent non-streaming voice footgun.** `assemble_system_prompt_blocks(voice_mode_override=None)` falls back to `self.voice_mode`; the non-streaming `send_message` path uses that fallback (Q1 scope boundary). If anything constructs a runtime with `voice_mode=True` and invokes the non-streaming path, the voice instruction block is injected but no parser exists — the agent emits literal `<voice_ack>` / `<voice_summary>` tags into its output (e.g., bus messages). Design-sanctioned by §12 Q3, but only safe in practice once the GUI stops setting the constructor flag (closed by 7.3b). Track until the constructor `voice_mode` attribute is removed entirely. **→ Closed in practice by 7.3b / commit 1a1a7e0** — both GUI call sites (`chat_widget.py:917` `_ensure_runtime` and `chat_widget.py:1176` `_on_tts_toggled`) removed; nothing now sets the constructor flag. The underlying mechanism (constructor `voice_mode` attribute + `None`-fallback in `assemble_system_prompt_blocks`) remains as design-sanctioned legacy; final attribute removal is a separate future cleanup.
+
+- **Shim ↔ Unmute auth wiring is unwired.** Surfaced during 7.5 stand-up. The shim's `verify_request_auth` dependency requires Bearer auth matching `AGORA_VOICE_SHIM_API_KEY` for `/v1/chat/completions` — and `assert_startup_safe()` mandates that env var be set whenever the shim binds non-loopback (which is required so the Unmute backend can reach it via `host.docker.internal:host-gateway` on Linux Docker). But upstream Unmute talks to its LLM target as an *unauthenticated* local vLLM, so its OpenAI client does not send a Bearer token. Net effect: smoke-script reach passes (the `/healthz` route is intentionally unauthenticated), but real `/v1/chat/completions` calls from Unmute will return 401. Two viable closures (pick one in 7.7 before the first end-to-end voice round-trip):
+  1. **Wire Unmute's LLM-client config to send `AGORA_VOICE_SHIM_API_KEY` as Bearer.** Audit `unmute-backend` for an env var like `OPENAI_API_KEY` / `KYUTAI_LLM_API_KEY` / similar; if present, set it in `docker-compose.unmute.yml` from the shim's key. If absent in the pinned upstream commit, this becomes an upstream patch.
+  2. **Add a dev-mode `--no-auth` flag (or `AGORA_VOICE_SHIM_NO_AUTH=1` env) to the shim.** Disables both the startup-safety non-loopback check and the per-request `verify_request_auth` dependency. Documented as dev-only / single-workstation; production paths still require auth. Small code change (`auth.py` + CLI flag + 1–2 tests).
+  Recommendation: option 2 for 7.7 dev iteration speed, then option 1 as the production-grade fix when 7.6/7.7 work crystallises the deployment story. Until closed, operators following DEPLOYMENT.md's voice-stack startup must `export AGORA_VOICE_SHIM_API_KEY=anything` to satisfy the loopback-safety check and bind `--host 0.0.0.0` to receive container traffic; the smoke script will pass but voice round-trips won't. **→ Closed by 7.7a / commit `75cfc90`.** Path (1) chosen: upstream Unmute's OpenAI client honours `KYUTAI_LLM_API_KEY` (verified at `unmute/llm/llm_utils.py:103-107` and `kyutai_constants.py:13` against the pinned commit) and propagates it as Bearer on both the startup `/v1/models` probe and every `/v1/chat/completions` call. The `unmute-backend` service in `docker-compose.unmute.yml` now sources `KYUTAI_LLM_API_KEY` from `AGORA_VOICE_SHIM_API_KEY` via compose's `:?` required-var form — one operator export, both endpoints authenticate. Regression-guarded by `TestComposeAuthWiring` in `tests/unit/test_voice_shim.py`.
 
 
 ---

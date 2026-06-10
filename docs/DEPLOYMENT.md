@@ -18,7 +18,8 @@
 9. [Scripts Reference](#9-scripts-reference)
 10. [systemd Service (Production)](#10-systemd-service-production)
 11. [Project Structure](#11-project-structure)
-12. [Cleanup Flags](#cleanup-flags)
+12. [Voice Stack (Phase 7)](#voice-stack-phase-7)
+13. [Cleanup Flags](#cleanup-flags)
 
 ---
 
@@ -628,6 +629,195 @@ agora/
 - `__pycache__/`, `*.pyc`, `*.egg-info/` — build artifacts
 - `.pytest_cache/`, `.mypy_cache/`, `.coverage`, `htmlcov/` — tool caches
 - `*.log` — log files
+
+---
+
+## Voice Stack (Phase 7)
+
+The voice stack adds three GPU-backed Docker services (Kyutai STT, Kyutai
+TTS, Unmute backend) that orchestrate spoken interaction with any Agora
+agent. They sit in front of the **voice shim** (`agora voice-shim`),
+which runs **natively on the host** and translates the OpenAI Chat
+Completions wire protocol to Agora's internal runtime.
+
+This section covers operator setup. The protocol architecture lives in
+[VOICE.md](VOICE.md) and `docs/phase7_voice_redesign.md`.
+
+### Prerequisites
+
+| Component | Verification | Notes |
+|-----------|--------------|-------|
+| **NVIDIA Container Toolkit** | `docker run --rm --gpus all nvidia/cuda:12.6.0-base-ubuntu22.04 nvidia-smi` shows your GPU | Install via `sudo apt install nvidia-container-toolkit && sudo systemctl restart docker` if missing. |
+| **GPU VRAM budget** | `nvidia-smi` shows ≥ 8 GB free | Estimated ~7.8 GB across STT + TTS + backend on first model load. |
+| **Docker Compose v2+** | `docker compose version` | Compose v2 is required for the `deploy.resources.reservations.devices` GPU syntax and `depends_on.condition: service_healthy`. |
+| **Voice extras installed** | `pip show fastapi uvicorn` works | `pip install -e ".[voice]"` (or `[dev]`) from Phase 7.4a. |
+| **HuggingFace token** | `echo $HUGGING_FACE_HUB_TOKEN` non-empty | Required by `moshi-server` for model pulls — even public weights are rate-limited without one. |
+| **Upstream Unmute clone** | `ls $AGORA_UNMUTE_REPO_DIR` shows the repo | See "Pinned versions" below. Upstream publishes no Docker images; build is local. |
+
+### Pinned versions
+
+As of **2026-06-02**, `kyutai-labs/unmute` publishes no Docker Hub
+images and no GitHub release tags. Reproducibility comes from the
+**upstream git commit** the operator checks out, not from image SHA
+digests.
+
+| Service | Source | Pinned commit / image |
+|---------|--------|------------------------|
+| `kyutai-stt` | Built from `${AGORA_UNMUTE_REPO_DIR}/services/moshi-server/public.Dockerfile` | upstream commit `4f1e394b6c2e3bad9fd0ad2d58a8c99e1dfa5b8f` |
+| `kyutai-tts` | Same as STT (image is dual-role) | same |
+| `unmute-backend` | Built from `${AGORA_UNMUTE_REPO_DIR}` (target `hot-reloading`) | same |
+
+To bump: update the SHA in `docker-compose.unmute.yml` (top header
+comment) AND in this table, then re-checkout the new ref on the
+operator clone and run `docker compose -f docker-compose.unmute.yml
+build`. Smoke-test before committing the bump.
+
+### Port allocation
+
+| Port | Service | Layer | Notes |
+|------|---------|-------|-------|
+| 5433 | PostgreSQL | Existing | Host-side port; container is 5432. |
+| 8000 | Unmute backend | Voice (Phase 7.5) | `AGORA_UNMUTE_BACKEND_PORT` overridable. |
+| 8002 | Voice shim | Voice (Phase 7.4) | Native on host; `agora voice-shim` default. |
+| 8003 | Audio I/O service | Voice (Phase 7.6a, reserved) | Not yet implemented. |
+| 8880 | Kokoro TTS | Voice (Phase 5 fallback) | Pre-7.5 path; remains available. |
+
+### Startup procedure
+
+Order matters — Unmute's backend reaches the shim on startup and will
+crash-loop if the shim is unreachable.
+
+```bash
+# 1. Postgres (existing infrastructure)
+docker compose up -d
+
+# 2. Prepare upstream Unmute clone (one-time)
+git clone https://github.com/kyutai-labs/unmute.git ~/unmute
+git -C ~/unmute checkout 4f1e394b6c2e3bad9fd0ad2d58a8c99e1dfa5b8f
+
+# 2a. One-time secrets — create .env.voice_stack at repo root
+#     with your HuggingFace token (and any overrides). The file is
+#     gitignored; never check it in.
+cat > .env.voice_stack <<'ENVEOF'
+export HUGGING_FACE_HUB_TOKEN=hf_...   # from your HF account
+ENVEOF
+
+# 2b. Source the env helper. Reads .env.voice_stack + applies sensible
+#     defaults for AGORA_UNMUTE_REPO_DIR, AGORA_VOICE_SHIM_API_KEY,
+#     AGORA_DEFAULT_AGENT_ID. Run this in EVERY shell that needs to
+#     drive `docker compose -f docker-compose.unmute.yml` or
+#     `agora voice-shim`.
+source scripts/voice_stack_env.sh
+
+# 3. Voice shim — native on the host (separate terminal or tmux pane).
+#    Source the env helper FIRST in that shell so AGORA_VOICE_SHIM_API_KEY
+#    is set. Bind to 0.0.0.0 so the Unmute container can reach it via
+#    host.docker.internal:host-gateway.
+#
+#    Phase 7.7a: the same AGORA_VOICE_SHIM_API_KEY is also injected
+#    into unmute-backend as KYUTAI_LLM_API_KEY (Bearer for outbound
+#    LLM calls). One export, both sides authenticate.
+source scripts/voice_stack_env.sh
+agora voice-shim --host 0.0.0.0
+
+# 4. Unmute stack — first run builds the images (~10–20 min).
+#    Source the env helper here too so AGORA_VOICE_SHIM_API_KEY +
+#    AGORA_UNMUTE_REPO_DIR + HUGGING_FACE_HUB_TOKEN are set.
+source scripts/voice_stack_env.sh
+docker compose -f docker-compose.unmute.yml up -d
+
+# 5. Verify
+./scripts/voice_stack_smoke.sh
+```
+
+The smoke script checks the shim's `/healthz`, probes each container's
+service port directly (bypassing Docker healthchecks, which have
+proven unreliable across recreates — see the troubleshooting section),
+the host-to-container backend port, and (crucially) that the backend
+container can reach the shim via `host.docker.internal`.
+
+### The Linux `host.docker.internal` gotcha
+
+On macOS / Windows, Docker Desktop maps `host.docker.internal` to the
+host automatically. On Linux, it does not — the resolution must be
+declared explicitly:
+
+```yaml
+extra_hosts:
+  - "host.docker.internal:host-gateway"
+```
+
+This entry is present on the `unmute-backend` service in
+`docker-compose.unmute.yml`. Removing it is the **single most common
+cause** of "LLM unreachable" startup failures. Symptoms:
+
+- Backend container starts but exits with HTTP connection errors.
+- Smoke script step 3 (backend → `host.docker.internal:8002/healthz`)
+  fails with `Could not resolve host`.
+- Shim logs show no incoming traffic from the backend.
+
+If you see any of the above, check that the `extra_hosts` entry is
+intact and that `host-gateway` is a valid Docker network alias on your
+Docker version (Docker 20.10+).
+
+### Troubleshooting
+
+**GPU passthrough not working.** Run the toolkit verification command
+in the prerequisites table. If it fails, the most likely cause is
+toolkit/host-driver version skew. Reinstall the toolkit matching your
+driver: `nvidia-smi | grep "Driver Version"` → check
+[NVIDIA Container Toolkit support matrix](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
+
+**Build fails on `moshi-server` Rust compile.** The Rust target volumes
+(`stt-target`, `tts-target`) cache builds; a failed first build can
+leave them in a half-state. Clean and retry:
+
+```bash
+docker compose -f docker-compose.unmute.yml down
+docker volume rm agora_stt-target agora_tts-target agora_cargo-registry-stt agora_cargo-registry-tts
+docker compose -f docker-compose.unmute.yml build --no-cache kyutai-stt kyutai-tts
+```
+
+**Healthcheck reports unhealthy but service is up.** The healthchecks
+in `docker-compose.unmute.yml` are TCP-port probes (upstream documents
+no real `/health` endpoint as of the pinned commit). They confirm the
+port is open, not that model load completed. Read the container logs:
+
+```bash
+docker compose -f docker-compose.unmute.yml logs -f kyutai-stt
+```
+
+A successful first start prints model-load progress and "listening on
+:8080" — anything else is a real failure.
+
+**Voice cloning samples aren't picked up.** The TTS container mount
+target (`/app/voice_samples`) is **not verified upstream as of the
+pinned commit**. Confirm what the container actually expects:
+
+```bash
+docker compose -f docker-compose.unmute.yml exec kyutai-tts find / -name "voices.yaml" 2>/dev/null
+```
+
+Adjust the mount target in `docker-compose.unmute.yml` if it differs.
+
+**Backend logs show "LLM target unreachable" repeatedly.** The shim
+isn't running, or the `extra_hosts` entry is missing/broken (see the
+Linux gotcha above). Confirm with: `curl -f http://localhost:8002/healthz`
+from the host, then from the container with `docker compose -f
+docker-compose.unmute.yml exec unmute-backend curl -f
+http://host.docker.internal:8002/healthz`.
+
+### Updating pinned versions
+
+1. Find the upstream commit you want: `git ls-remote https://github.com/kyutai-labs/unmute.git`.
+2. Update **both** locations:
+   - The header comment in `docker-compose.unmute.yml`.
+   - The "Pinned versions" table above.
+3. `git -C $AGORA_UNMUTE_REPO_DIR fetch && git -C $AGORA_UNMUTE_REPO_DIR checkout <new-sha>`.
+4. `docker compose -f docker-compose.unmute.yml build`.
+5. `docker compose -f docker-compose.unmute.yml up -d`.
+6. `./scripts/voice_stack_smoke.sh`.
+7. Commit the version bump if everything passes.
 
 ---
 

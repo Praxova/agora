@@ -208,14 +208,54 @@ After streaming completes, if `_tts_enabled` is true:
 
 ## Voice Mode System Prompt Injection
 
-When `voice_mode` is `True` on an `AgentRuntime`, the runtime prepends a `VOICE_MODE_INSTRUCTIONS` block to the system prompt (defined in `core/runtime.py`). This instructs the LLM to include a `<voice_summary>` tag at the end of every response.
+When `voice_mode` is `True` on an `AgentRuntime`, the runtime prepends the
+`VOICE_MODE_INSTRUCTIONS` block to the system prompt (defined in
+`core/runtime.py`). The Phase 7 redesign expands this from one tag to three,
+so the agent can hold the conversational floor while it works rather than
+producing a single deferred summary.
 
-The instructions tell the agent to:
-- Write the full detailed response normally (displayed on screen).
-- Append a 2–3 sentence spoken summary (under 50 words) inside `<voice_summary>` tags.
-- Skip the tag only if the entire response is very short (under 60 words), since the full response will be spoken directly in that case.
+### Voice Mode Tags
 
-This creates a two-track output: the screen shows the full response, while TTS speaks a concise summary. The `parse_voice_summary()` function in `voice/__init__.py` handles extraction and fallback.
+| Tag | Required? | Word limit | When emitted |
+|-----|-----------|------------|--------------|
+| `<voice_ack>` | mandatory | < 25 | First tokens, BEFORE any tool calls |
+| `<voice_progress>` | optional | < 20 | Between tool rounds when work takes > ~10 s; may repeat |
+| `<voice_summary>` | mandatory* | < 50 | Final tokens, 2-3 sentence curated summary |
+
+\* `voice_summary` may be skipped when the entire response is under 60 words —
+in that case the full response is spoken directly. This matches the Phase 5
+backward-compatible behaviour preserved in `voice/parse_voice_summary()`.
+
+Anything OUTSIDE the three tags is displayed on the user's screen but NOT
+spoken. The voice and display tracks are decoupled, which means the agent
+can give the screen a detailed multi-paragraph response while the ear hears
+only the curated `voice_ack` → silence-during-tool-work → `voice_summary`
+arc. See `docs/phase7_voice_redesign.md` §4 for the full design rationale.
+
+### Anti-Priming Note
+
+The prompt body renders example tags inside markdown backticks
+(`` `<voice_ack>...</voice_ack>` ``) rather than as bare angle brackets, so
+the agent does not pattern-match against literal tag spellings and start
+emitting them in contexts where they were not intended. The parser
+(`agora.voice.streaming.StreamingVoiceParser`) only inspects assistant-
+emitted tokens, never the prompt itself, so this is purely an LLM-priming
+concern. The block does include one bare-tagged "worked example" delimited
+by `<!-- EXAMPLE_START -->` / `<!-- EXAMPLE_END -->` HTML comments — that
+block deliberately shows the literal bare-tag format the agent should
+emit. Phase 7.1 cleanup flag #7 is resolved by this rendering choice.
+
+### Display vs Voice in Practice
+
+The two-track output is consumed differently by each frontend:
+- **Phase 5 cascaded path** (push-to-talk + Kokoro): `parse_voice_summary()`
+  collects the events, returns `(display_text, voice_text)`, the display
+  string is shown in the chat bubble, and the voice string is sent to TTS
+  as a single chunk.
+- **Phase 7 streaming path** (open-mic + Unmute + voice shim): the runtime
+  yields `VoiceStreamEvent`s during generation; `display_text` events route
+  to the chat bubble in real time, while `ack_text` / `progress_text` /
+  `summary_text` events stream to TTS as they arrive.
 
 ---
 

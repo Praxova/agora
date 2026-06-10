@@ -1,0 +1,652 @@
+"""WebSocket client to the Unmute backend.
+
+Implements the upstream connection mechanics verified against
+``kyutai-labs/unmute @ 4f1e394`` and documented in
+``docs/phase7_voice_audio_protocol.md`` §13:
+
+  - URL path: ``/v1/realtime``.
+  - WebSocket subprotocol: ``realtime``.
+  - First outbound message: ``session.update`` with voice + instructions.
+  - Outbound audio: base64-encoded PCM int16 inside JSON
+    ``input_audio_buffer.append`` events.
+  - Inbound transcript: ``conversation.item.input_audio_transcription.delta``
+    deltas, finalised by ``input_audio_buffer.speech_stopped``.
+  - Inbound speaking edges: rising from ``response.audio.delta``
+    arrival (with 200 ms debounce), falling from ``response.audio.done``.
+
+7.6a-2 scope (this iteration):
+
+  - **Reconnect supervisor** with exponential backoff
+    (1/2/4/8/16/30 s cap, indefinite, reset on success), per
+    protocol §8. ``connect()`` returns the FIRST attempt's outcome
+    so the session can fail-fast at session start; subsequent
+    drops are handled in the background via the supervisor.
+  - **Real transcript dispatch** — accumulator + final synthesis on
+    speech_stopped.
+  - **Speaking edge logic** with 200 ms debounce on audio deltas.
+  - **Audio frame encoding** — caller passes raw PCM int16 bytes;
+    this module base64-encodes and JSON-wraps before send.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import time
+from collections.abc import Callable, Coroutine
+from typing import Any
+
+import websockets
+from websockets.asyncio.client import ClientConnection
+from websockets.exceptions import ConnectionClosed, WebSocketException
+
+from agora.voice_audio.protocol import (
+    ErrorEvent,
+    Event,
+    SpeakingEvent,
+    StatusEvent,
+    TranscriptEvent,
+)
+
+logger = logging.getLogger(__name__)
+
+
+EventEmitter = Callable[[Event], Coroutine[Any, Any, None]]
+
+
+# Reconnect backoff schedule (§8 of the protocol spec). Indices past
+# the end of the list cap at 30 s; the supervisor never gives up.
+_BACKOFF_SCHEDULE_S: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
+
+# Debounce on the rising edge of `speaking`. response.audio.delta
+# arrives in bursts; we debounce by 200 ms so the rising edge only
+# fires once per agent utterance. The falling edge from
+# response.audio.done is NOT debounced (it's a definitive end).
+_SPEAKING_DEBOUNCE_S: float = 0.2
+
+
+def _backoff_for_attempt(attempt: int) -> float:
+    """Return the delay before attempt ``attempt`` (1-indexed). Caps
+    at the last entry in the schedule."""
+    idx = max(0, attempt - 1)
+    if idx >= len(_BACKOFF_SCHEDULE_S):
+        return _BACKOFF_SCHEDULE_S[-1]
+    return _BACKOFF_SCHEDULE_S[idx]
+
+
+def _is_audio_delta(payload: dict[str, Any]) -> bool:
+    return payload.get("type") == "response.audio.delta"
+
+
+def _build_session_update(voice_id: str) -> dict[str, Any]:
+    """Initial session.update payload. ``allow_recording`` defaults to
+    False (we don't ship server-side recording). ``instructions``
+    are intentionally omitted: the agent's system prompt is injected
+    by Agora's runtime, which the shim drives — Unmute should not
+    add its own."""
+    return {
+        "type": "session.update",
+        "session": {
+            "voice": voice_id,
+            "allow_recording": False,
+        },
+    }
+
+
+class UnmuteClient:
+    """Owns the WebSocket connection to Unmute for one session.
+
+    Lifecycle:
+        client = UnmuteClient(unmute_url, emit_event=session.emit)
+        ok = await client.connect(agent_id, voice_id)
+        if ok:
+            # client is now live; if the connection drops, the
+            # supervisor reconnects in the background and emits
+            # status events. The session keeps using the same
+            # client instance through reconnects.
+            await client.send_audio(pcm_chunk)
+        await client.close()
+
+    All public methods are coroutine-safe (no thread interaction).
+    Audio PCM crosses the thread boundary in ``audio_io.AudioIO`` before
+    reaching this client.
+    """
+
+    def __init__(
+        self,
+        unmute_url: str,
+        *,
+        emit_event: EventEmitter,
+    ) -> None:
+        self._unmute_url = unmute_url
+        self._emit_event = emit_event
+
+        self._ws: ClientConnection | None = None
+        self._supervisor_task: asyncio.Task[None] | None = None
+
+        # Phase 7.7c — Opus encoder. Unmute's backend reads inbound
+        # audio via `sphn.OpusStreamReader.append_bytes` (the
+        # `opus_bytes` variable name in upstream's main_websocket.py),
+        # so the audio service has to encode raw PCM to Ogg/Opus
+        # before sending. Lazily constructed on first send_audio so
+        # tests that don't exercise the audio path don't pay the
+        # encoder-init cost.
+        self._opus_writer: Any = None
+
+        # Live connection state — kept in sync with what the supervisor
+        # has most recently emitted. The session reads this to build
+        # its "initial status on new GUI connect" snapshot so the GUI
+        # sees the real current state even mid-reconnect.
+        self._connection_state: str = "disconnected"
+
+        self._agent_id: str = ""
+        self._voice_id: str = ""
+
+        # Transcript accumulator — drained on speech_stopped, reset to
+        # empty after emission.
+        self._transcript_buffer: str = ""
+
+        # Speaking-edge tracking. We track our own emitted state so
+        # the GUI sees clean rising/falling edges even when upstream
+        # bursts response.audio.delta back-to-back.
+        self._speaking: bool = False
+        self._last_audio_delta_at: float = 0.0
+        self._speaking_rising_task: asyncio.Task[None] | None = None
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    @property
+    def connection_state(self) -> str:
+        """Current live connection state — one of ``"disconnected"``,
+        ``"connecting"``, ``"connected"``, ``"reconnecting"``. The
+        session reads this when building its initial-status snapshot
+        for a fresh GUI client so the GUI sees the real current state
+        even while the supervisor is mid-reconnect."""
+        return self._connection_state
+
+    async def connect(self, agent_id: str, voice_id: str) -> bool:
+        """Open the WebSocket and start the supervisor.
+
+        Returns ``True`` if the first attempt succeeded (the
+        supervisor is now running in the background). Returns
+        ``False`` if the first attempt failed — the session bails;
+        no supervisor task remains.
+        """
+        self._agent_id = agent_id
+        self._voice_id = voice_id
+
+        self._connection_state = "connecting"
+        await self._emit(StatusEvent(
+            connection="connecting",
+            agent_id=agent_id,
+            voice_id=voice_id,
+        ))
+
+        try:
+            self._ws = await self._open_connection()
+        except (OSError, WebSocketException) as exc:
+            logger.warning(
+                "voice-audio: Unmute connect failed (%s): %s",
+                self._unmute_url, exc,
+            )
+            self._connection_state = "disconnected"
+            await self._emit(StatusEvent(
+                connection="disconnected",
+                agent_id=agent_id,
+                voice_id=voice_id,
+            ))
+            await self._emit_error(
+                "unmute_unreachable",
+                f"Could not reach Unmute at {self._unmute_url}: {exc}",
+            )
+            return False
+
+        # Phase 7.7c — catch ConnectionClosed during the initial
+        # session.update send. Unmute can crash mid-handshake with
+        # code 1011 + a generic "internal server error" message
+        # (auth issue, missing voice, GPU exhaustion, etc.); without
+        # this catch the exception propagates up through handle_start
+        # → dispatch → the control WS's read loop, taking the GUI
+        # connection down with no actionable signal.
+        try:
+            await self._send_session_update()
+        except (ConnectionClosed, WebSocketException) as exc:
+            close_code = getattr(exc, "code", None)
+            if close_code is None and hasattr(exc, "rcvd"):
+                close_code = getattr(exc.rcvd, "code", None)
+            close_reason = getattr(exc, "reason", "")
+            if not close_reason and hasattr(exc, "rcvd"):
+                close_reason = getattr(exc.rcvd, "reason", "") or ""
+            logger.warning(
+                "voice-audio: Unmute closed during session.update "
+                "(code=%s reason=%s)", close_code, close_reason,
+            )
+            self._connection_state = "disconnected"
+            await self._emit(StatusEvent(
+                connection="disconnected",
+                agent_id=agent_id,
+                voice_id=voice_id,
+            ))
+            await self._emit_error(
+                "unmute_unreachable",
+                f"Unmute closed the WebSocket during session.update "
+                f"(code={close_code} reason={close_reason!r}). "
+                "Common causes: shim unreachable from container, "
+                "KYUTAI_LLM_API_KEY mismatch, unknown voice_id, "
+                "or GPU exhaustion. Check `docker compose logs "
+                "unmute-backend`.",
+            )
+            return False
+
+        self._connection_state = "connected"
+        await self._emit(StatusEvent(
+            connection="connected",
+            agent_id=agent_id,
+            voice_id=voice_id,
+        ))
+
+        self._supervisor_task = asyncio.create_task(
+            self._supervisor_loop(),
+            name=f"voice-audio-unmute-supervisor-{agent_id}",
+        )
+        return True
+
+    async def close(self) -> None:
+        """Tear down the WebSocket and stop the supervisor.
+
+        Idempotent. Cancellation-safe — if the supervisor is in the
+        middle of a backoff sleep, it exits cleanly without leaving
+        sockets open.
+        """
+        # Cancel speaking-rising debounce task if pending.
+        if (
+            self._speaking_rising_task is not None
+            and not self._speaking_rising_task.done()
+        ):
+            self._speaking_rising_task.cancel()
+            try:
+                await self._speaking_rising_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._speaking_rising_task = None
+
+        # Cancel the supervisor.
+        if self._supervisor_task is not None and not self._supervisor_task.done():
+            self._supervisor_task.cancel()
+            try:
+                await self._supervisor_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._supervisor_task = None
+
+        # Close the active socket if any.
+        if self._ws is not None:
+            try:
+                await self._ws.close()
+            except Exception:
+                logger.exception("voice-audio: Unmute close failed")
+            self._ws = None
+
+        # Reset the Opus encoder on close so a reconnect starts a
+        # fresh stream (Ogg headers are emitted on the first
+        # append_pcm call after construction).
+        self._opus_writer = None
+
+        self._connection_state = "disconnected"
+
+    async def send_audio(self, pcm: bytes) -> None:
+        """Forward one PCM int16 chunk to Unmute, Ogg/Opus-encoded.
+
+        Phase 7.7c — Unmute's backend pipeline expects Opus on the
+        inbound side (``opus_reader.append_bytes`` in
+        ``unmute/main_websocket.py:470``). Sending raw PCM bytes
+        produces "unexpected ogg capture pattern" ValueErrors on the
+        server. We convert int16 PCM → float32 → ``sphn.OpusStreamWriter``,
+        then base64-encode the resulting Ogg/Opus bytes for the
+        ``input_audio_buffer.append`` event.
+
+        The encoder buffers internally; ``append_pcm`` may return
+        empty bytes for small chunks (the buffer isn't full enough to
+        produce an Opus packet). That's fine — we just don't send that
+        frame on the wire; the next chunk gets concatenated and
+        eventually produces packet bytes.
+
+        No-op when not currently connected (drop-on-floor — the
+        supervisor's reconnect cadence is the operator-visible signal,
+        not the audio backlog).
+        """
+        if self._ws is None:
+            return
+
+        # Lazy-init the encoder on first send.
+        if self._opus_writer is None:
+            import sphn  # type: ignore[import-untyped]
+            self._opus_writer = sphn.OpusStreamWriter(24_000)
+
+        # int16 PCM bytes → float32 numpy array in [-1.0, 1.0].
+        import numpy as np
+        int16 = np.frombuffer(pcm, dtype=np.int16)
+        # Defensive: bail on a truncated frame so the encoder's
+        # internal state isn't corrupted by a non-int16-aligned chunk.
+        if int16.size == 0:
+            return
+        float32 = (int16.astype(np.float32) / 32768.0)
+
+        # Encode. Returns bytes; may be empty if the encoder is
+        # still buffering.
+        opus_bytes = await asyncio.to_thread(
+            self._opus_writer.append_pcm, float32,
+        )
+        if not opus_bytes:
+            return
+
+        payload = {
+            "type": "input_audio_buffer.append",
+            "audio": base64.b64encode(opus_bytes).decode("ascii"),
+        }
+        try:
+            await self._ws.send(json.dumps(payload))
+        except ConnectionClosed:
+            logger.debug(
+                "voice-audio: Unmute connection closed during send_audio"
+            )
+
+    async def send_command(self, command: dict[str, Any]) -> None:
+        """Send a JSON control message to Unmute (e.g., a fresh
+        ``session.update`` for a voice change). No-op when not
+        connected.
+
+        Note that :meth:`set_voice` is the preferred mid-session
+        voice-change path — it goes through the same `session.update`
+        machinery and updates the local ``voice_id`` so a reconnect
+        replays the right voice.
+        """
+        if self._ws is None:
+            return
+        try:
+            await self._ws.send(json.dumps(command))
+        except ConnectionClosed:
+            logger.debug(
+                "voice-audio: Unmute connection closed during send_command"
+            )
+
+    async def set_voice(self, voice_id: str) -> None:
+        """Change the active voice. Updates the local state so a
+        subsequent reconnect uses the new voice in its session.update,
+        and forwards a fresh session.update to the current connection."""
+        self._voice_id = voice_id
+        if self._ws is None:
+            return
+        await self.send_command(_build_session_update(voice_id))
+
+    # ------------------------------------------------------------------
+    # Internals — connection + supervisor
+    # ------------------------------------------------------------------
+
+    async def _open_connection(self) -> ClientConnection:
+        """Open one WebSocket with the upstream's required subprotocol.
+        Raises on failure (caller decides how to react)."""
+        return await websockets.connect(
+            self._unmute_url,
+            subprotocols=[websockets.Subprotocol("realtime")],
+        )
+
+    async def _send_session_update(self) -> None:
+        """Send the initial session.update with our current voice.
+        Idempotent if called twice with the same voice."""
+        if self._ws is None:
+            return
+        payload = _build_session_update(self._voice_id)
+        await self._ws.send(json.dumps(payload))
+
+    async def _supervisor_loop(self) -> None:
+        """Run the recv loop; on disconnect, reconnect with backoff.
+
+        Reconnect schedule (protocol §8): 1, 2, 4, 8, 16, 30, 30, ...
+        seconds. Reset to 1 s after a successful reconnect. No retry
+        cap. Cancellation drops the current sleep / connect cleanly.
+        """
+        attempt = 0
+        try:
+            while True:
+                # Run the recv loop until the connection drops.
+                if self._ws is not None:
+                    try:
+                        await self._recv_loop()
+                    except ConnectionClosed:
+                        pass
+                    except Exception as exc:
+                        logger.exception(
+                            "voice-audio: Unmute recv loop crashed: %s", exc,
+                        )
+                        await self._emit_error(
+                            "internal_error",
+                            f"Unmute recv loop failed: {exc}",
+                        )
+
+                # Recv loop exited → connection is gone.
+                self._ws = None
+                attempt = 1
+
+                # Reconnect loop.
+                while True:
+                    delay = _backoff_for_attempt(attempt)
+                    self._connection_state = "reconnecting"
+                    await self._emit(StatusEvent(
+                        connection="reconnecting",
+                        agent_id=self._agent_id,
+                        voice_id=self._voice_id,
+                        attempt=attempt,
+                    ))
+                    await asyncio.sleep(delay)
+
+                    try:
+                        self._ws = await self._open_connection()
+                    except (OSError, WebSocketException) as exc:
+                        logger.info(
+                            "voice-audio: Unmute reconnect attempt %d failed: %s",
+                            attempt, exc,
+                        )
+                        attempt += 1
+                        continue
+
+                    # Reconnect succeeded — restore session, reset
+                    # attempt counter, jump back to the outer loop
+                    # to run the recv loop again.
+                    await self._send_session_update()
+                    self._connection_state = "connected"
+                    await self._emit(StatusEvent(
+                        connection="connected",
+                        agent_id=self._agent_id,
+                        voice_id=self._voice_id,
+                    ))
+                    break
+        except asyncio.CancelledError:
+            logger.debug("voice-audio: Unmute supervisor cancelled")
+            raise
+
+    # ------------------------------------------------------------------
+    # Internals — recv loop + dispatch
+    # ------------------------------------------------------------------
+
+    async def _recv_loop(self) -> None:
+        """Consume Unmute's WebSocket frames and emit protocol events.
+
+        Binary frames are NOT used by upstream (verified against
+        the pinned commit); we accept-and-drop them defensively in
+        case a future version changes that. Text frames are JSON
+        events per `openai_realtime_api_events.py`.
+        """
+        assert self._ws is not None
+        async for frame in self._ws:
+            if isinstance(frame, (bytes, bytearray)):
+                # Upstream doesn't send binary in the pinned commit;
+                # tolerate and drop.
+                continue
+            try:
+                payload = json.loads(frame)
+            except json.JSONDecodeError:
+                logger.debug(
+                    "voice-audio: non-JSON Unmute text frame, skipping"
+                )
+                continue
+            if not isinstance(payload, dict):
+                continue
+            await self._dispatch_inbound(payload)
+
+    async def _dispatch_inbound(self, payload: dict[str, Any]) -> None:
+        """Translate one upstream event into a protocol Event (or
+        side-effect such as updating the speaking debounce state).
+
+        Only the event types we surface are handled here; unknown
+        types are logged at DEBUG and dropped. The full upstream
+        event taxonomy is in
+        `kyutai-labs/unmute @ 4f1e394 — openai_realtime_api_events.py`.
+        """
+        event_type = payload.get("type")
+
+        if event_type == "conversation.item.input_audio_transcription.delta":
+            delta = payload.get("delta", "")
+            if isinstance(delta, str) and delta:
+                self._transcript_buffer += delta
+                await self._emit(TranscriptEvent(text=delta, final=False))
+            return
+
+        if event_type == "input_audio_buffer.speech_stopped":
+            # Synthesise the "transcription complete" signal upstream
+            # doesn't emit. Drain the accumulator and reset.
+            text = self._transcript_buffer
+            self._transcript_buffer = ""
+            await self._emit(TranscriptEvent(text=text, final=True))
+            return
+
+        if event_type == "response.audio.delta":
+            await self._on_audio_delta()
+            return
+
+        if event_type == "response.audio.done":
+            await self._on_audio_done()
+            return
+
+        if event_type == "error":
+            await self._emit_error_from_upstream(payload)
+            return
+
+        # Known-but-not-surfaced (debug-only): response.created,
+        # response.text.{delta,done}, response.audio_transcript.delta,
+        # input_audio_buffer.speech_started, session.updated,
+        # unmute.interrupted_by_vad, unmute.additional_outputs, etc.
+        logger.debug(
+            "voice-audio: Unmute event ignored: type=%s keys=%s",
+            event_type, list(payload.keys()),
+        )
+
+    # ------------------------------------------------------------------
+    # Internals — speaking edge tracking
+    # ------------------------------------------------------------------
+
+    async def _on_audio_delta(self) -> None:
+        """Rising-edge handler with debounce.
+
+        We track the timestamp of the last delta and schedule a
+        "rising edge" task that only fires the speaking=True event if
+        no debounce-canceller ran first. This collapses tight bursts
+        of deltas into a single rising edge per utterance.
+        """
+        self._last_audio_delta_at = time.monotonic()
+        if self._speaking:
+            return
+
+        # If a rising-edge task is already pending, the new delta
+        # extends its grace window (the task reads
+        # _last_audio_delta_at when it fires).
+        if (
+            self._speaking_rising_task is not None
+            and not self._speaking_rising_task.done()
+        ):
+            return
+
+        self._speaking_rising_task = asyncio.create_task(
+            self._fire_speaking_rising_edge(),
+            name="voice-audio-speaking-debounce",
+        )
+
+    async def _fire_speaking_rising_edge(self) -> None:
+        """Wait the debounce window, then emit speaking=True if no
+        falling edge intervened. Re-scheduled if more deltas arrive
+        during the wait — but only when ``_speaking`` is still False.
+        """
+        try:
+            await asyncio.sleep(_SPEAKING_DEBOUNCE_S)
+        except asyncio.CancelledError:
+            raise
+        if self._speaking:
+            # response.audio.done already ran in the meantime;
+            # rising edge is moot.
+            return
+        self._speaking = True
+        await self._emit(SpeakingEvent(value=True))
+
+    async def _on_audio_done(self) -> None:
+        """Falling edge — immediate, no debounce. Cancels any pending
+        rising-edge task."""
+        if (
+            self._speaking_rising_task is not None
+            and not self._speaking_rising_task.done()
+        ):
+            self._speaking_rising_task.cancel()
+            try:
+                await self._speaking_rising_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._speaking_rising_task = None
+        if not self._speaking:
+            return
+        self._speaking = False
+        await self._emit(SpeakingEvent(value=False))
+
+    # ------------------------------------------------------------------
+    # Internals — error mapping + emit helpers
+    # ------------------------------------------------------------------
+
+    async def _emit_error_from_upstream(self, payload: dict[str, Any]) -> None:
+        """Map an upstream `error` event into our protocol ErrorEvent.
+
+        Upstream shape (from ``ErrorDetails``):
+            error: {type:str, code:str?, message:str, param:str?, details:object?}
+
+        We surface ``internal_error`` as the protocol code unless the
+        upstream code maps to one of our recognised codes — extensible
+        as we discover real mappings during integration testing.
+        """
+        error_obj = payload.get("error")
+        if not isinstance(error_obj, dict):
+            await self._emit(ErrorEvent(
+                code="internal_error",
+                message="Upstream emitted an error event with no error object.",
+            ))
+            return
+
+        message = error_obj.get("message", "Upstream error.")
+        upstream_code = error_obj.get("code") or ""
+        details: dict[str, Any] = {}
+        if "type" in error_obj:
+            details["upstream_type"] = error_obj["type"]
+        if upstream_code:
+            details["upstream_code"] = upstream_code
+
+        await self._emit(ErrorEvent(
+            code="internal_error",
+            message=str(message),
+            details=details,
+        ))
+
+    async def _emit(self, event: Event) -> None:
+        await self._emit_event(event)
+
+    async def _emit_error(self, code: str, message: str) -> None:
+        await self._emit(ErrorEvent(code=code, message=message))

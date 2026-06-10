@@ -74,9 +74,12 @@ def _config_to_yaml_dict(config: AgentConfig) -> dict[str, Any]:
     data["model"] = config.model
     data["max_tokens"] = config.max_tokens
 
-    # Optional fields — only include if non-default
-    if config.voice:
-        data["voice"] = config.voice
+    # Optional fields — only include if non-default.
+    # Phase 7.7b: VoiceConfig serialises as a dict; round-trip via
+    # model_dump() so the default-factory shape is preserved on disk.
+    voice_dict = config.voice.model_dump()
+    if voice_dict:
+        data["voice"] = voice_dict
     if config.runtime_type and config.runtime_type != "messages":
         data["runtime_type"] = config.runtime_type
     if config.working_directory:

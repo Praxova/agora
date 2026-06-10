@@ -11,7 +11,7 @@ import logging
 import re
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSize
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -26,16 +26,15 @@ from PySide6.QtWidgets import (
     QListWidget,
     QMessageBox,
     QPushButton,
-    QSizePolicy,
     QSpinBox,
     QTextEdit,
     QVBoxLayout,
+    QWidget,
     QWizard,
     QWizardPage,
-    QWidget,
 )
 
-from agora.core.models import AgentConfig
+from agora.core.models import AgentConfig, VoiceConfig
 
 logger = logging.getLogger(__name__)
 
@@ -446,7 +445,7 @@ class _ReviewPage(QWizardPage):
         lines.append("")
 
         lines.append(f"{'═' * 50}")
-        lines.append(f"  YAML will be saved to:")
+        lines.append("  YAML will be saved to:")
         lines.append(f"    config/agents/{data['agent_id']}.yaml")
         lines.append(f"{'═' * 50}")
 
@@ -558,7 +557,11 @@ class AddAgentWizard(QWizard):
             runtime_type=data["runtime_type"],
             working_directory=data["working_directory"],
             venv_path=data["venv_path"],
-            voice=data["voice"],
+            # Phase 7.7b: wizard's Kokoro voice picker fills only the
+            # `default_voice` field; the other three VoiceConfig
+            # fields take their model defaults (enabled / Unmute's
+            # default voice / ack_required=True).
+            voice=VoiceConfig(default_voice=data["voice"]),
             system_prompt=data["system_prompt"],
             mcp_servers=[],  # Added later via Workspace panel
         )

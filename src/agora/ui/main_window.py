@@ -47,14 +47,14 @@ from agora.ui.widgets.agent_wizard import AddAgentWizard, DeleteAgentDialog
 from agora.ui.widgets.approval_panel import ApprovalPanel
 from agora.ui.widgets.broadcast_composer import BroadcastComposer
 from agora.ui.widgets.bus_viewer import BusViewer
+from agora.ui.widgets.chat_widget import ChatWidget
 from agora.ui.widgets.digest_preview import DigestPreviewPanel
 from agora.ui.widgets.escalation_panel import EscalationPanel
-from agora.ui.widgets.triage_review_panel import TriageReviewPanel
-from agora.ui.widgets.chat_widget import ChatWidget
+from agora.ui.widgets.hybrid_panel import HybridPanel
 from agora.ui.widgets.mcp_dashboard import MCPDashboard
 from agora.ui.widgets.mcp_registry_panel import MCPRegistryPanel
 from agora.ui.widgets.pm_dashboard_widget import PMDashboardWidget
-from agora.ui.widgets.hybrid_panel import HybridPanel
+from agora.ui.widgets.triage_review_panel import TriageReviewPanel
 from agora.ui.widgets.usage_panel import UsagePanel, UsageStatusWidget
 from agora.ui.widgets.workspace_panel import WorkspacePanel
 
@@ -88,6 +88,15 @@ class MainWindow(QMainWindow):
         self._workspace_panels: dict[str, WorkspacePanel] = {}
         self._agent_splitters: dict[str, QSplitter] = {}
         self._workspace_visible: dict[str, bool] = {}  # per-agent visibility
+
+        # Phase 7.6b-2: shared subprocess lifecycle manager for the
+        # audio service. Created here; passed to every ChatWidget so
+        # concurrent OPEN_MIC activations across widgets share one
+        # process. Operator-managed instances (already listening on
+        # port 8003) are detected and left alone.
+        from agora.ui.voice_subprocess import VoiceServiceLifecycle
+        self._voice_lifecycle = VoiceServiceLifecycle()
+
         self._bus_viewer: BusViewer | None = None
         self._triage_review_panel: TriageReviewPanel | None = None
         self._escalation_panel: EscalationPanel | None = None
@@ -270,6 +279,26 @@ class MainWindow(QMainWindow):
         )
         self._supervision_action.toggled.connect(self._on_supervision_toggled)
         toolbar.addAction(self._supervision_action)
+
+        # Phase 7.6b-1: global "show voice tags" preference.
+        # Off by default. When on, voice ack/progress/summary text is
+        # rendered into the chat bubble in a muted-italic style; when
+        # off, voice content is dropped at the sink boundary (Phase
+        # 7.3b behaviour). Per-agent toggling would conflate the
+        # preference with agent identity (locked Q6).
+        from agora.ui.voice_prefs import (
+            get_show_voice_tags,
+            set_show_voice_tags,
+        )
+        self._voice_tags_action = QAction("💬 Voice tags", self)
+        self._voice_tags_action.setCheckable(True)
+        self._voice_tags_action.setChecked(get_show_voice_tags())
+        self._voice_tags_action.setToolTip(
+            "Show voice ack/progress/summary text in chat bubbles "
+            "(muted italic). Global setting; off by default."
+        )
+        self._voice_tags_action.toggled.connect(set_show_voice_tags)
+        toolbar.addAction(self._voice_tags_action)
 
         toolbar.addSeparator()
 
@@ -573,7 +602,7 @@ class MainWindow(QMainWindow):
             # Tooltip with provider info
             provider_cfg = config.get_provider_config()
             runtime_note = (
-                "\nRuntime: hybrid (local tool execution)" 
+                "\nRuntime: hybrid (local tool execution)"
                 if config.runtime_type == "hybrid" else ""
             )
             item.setToolTip(
@@ -815,11 +844,15 @@ class MainWindow(QMainWindow):
         config = self._agents[agent_id]
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        # Chat widget (always present)
+        # Chat widget (always present). Phase 7.6b-2: pass the shared
+        # voice-service lifecycle manager so concurrent OPEN_MIC
+        # activations across chat widgets don't race-spawn multiple
+        # audio service subprocesses.
         chat = ChatWidget(
             agent_id=agent_id,
             config=config,
             orchestrator=self._orchestrator,
+            voice_lifecycle=self._voice_lifecycle,
         )
         chat.workspace_toggled.connect(
             lambda checked, aid=agent_id: self._on_workspace_toggled(aid, checked)
@@ -1717,6 +1750,16 @@ class MainWindow(QMainWindow):
             self._chat_widgets.clear()
 
             await self._orchestrator.release_all()
+
+            # Phase 7.6b-2: terminate the audio service subprocess if
+            # the GUI launched it. Operator-managed instances are left
+            # running (the lifecycle manager tracks this).
+            try:
+                await self._voice_lifecycle.shutdown()
+            except Exception:
+                logger.exception(
+                    "error shutting down voice-audio subprocess"
+                )
         except Exception:
             logger.exception("Error releasing runtimes during shutdown")
 
