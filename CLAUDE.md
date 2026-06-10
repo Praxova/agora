@@ -71,7 +71,7 @@ Detection: `type(loop).__name__ == "QAsyncioEventLoop"`. Dispatch: `run_coroutin
 | 2 — MCP Integration | ✅ Complete (per-agent MCP, registry, admin server) |
 | 3 — Linux GUI | ✅ Complete (PySide6 app, all widgets shipped) |
 | 4 — Sync Communication | ✅ Complete (timeout, retry, backoff, fallback) |
-| 5 — Voice | 🔄 In progress (STT/TTS working, push-to-talk refinement remaining) |
+| 5 — Voice | ✅ Complete (redesigned via internal Phase 7: three-tag streaming voice mode, OpenAI-compatible shim, Unmute STT/TTS Docker stack, E2E-verified audio path with measured TTFA 6.76 s + TTS 11.28 s on RTX 5080). See `docs/phase7_voice_redesign.md` + `docs/VOICE_TUNING.md`. |
 
 ## Entry Points (pyproject.toml)
 
