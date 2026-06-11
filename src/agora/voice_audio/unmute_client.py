@@ -119,9 +119,21 @@ class UnmuteClient:
         unmute_url: str,
         *,
         emit_event: EventEmitter,
+        on_audio: Callable[[bytes], None] | None = None,
     ) -> None:
         self._unmute_url = unmute_url
         self._emit_event = emit_event
+
+        # V1 (AGORA-003) — speaker sink for inbound TTS audio. Caller
+        # passes a sync callable; we feed it 800-sample (1600-byte)
+        # PCM int16 blocks at 24 kHz. The sink is expected to be
+        # ``AudioIO.enqueue_output``, which is already thread-safe
+        # (``queue.put_nowait`` with drop-oldest), so calling it
+        # directly from this coroutine is fine. Without this, inbound
+        # ``response.audio.delta`` events were dropped on the floor
+        # and the speaker callback pulled from an empty queue → pure
+        # silence.
+        self._on_audio = on_audio
 
         self._ws: ClientConnection | None = None
         self._supervisor_task: asyncio.Task[None] | None = None
@@ -134,6 +146,20 @@ class UnmuteClient:
         # tests that don't exercise the audio path don't pay the
         # encoder-init cost.
         self._opus_writer: Any = None
+
+        # V1 (AGORA-003) — Opus DECODER, mirror of ``_opus_writer``.
+        # Unmute sends TTS as base64-encoded Opus inside
+        # ``response.audio.delta`` events; we decode here and forward
+        # PCM to the speaker sink. Lazily constructed on the first
+        # inbound delta.
+        self._opus_reader: Any = None
+
+        # V1 (AGORA-003) — short-tail of int16 PCM samples carried
+        # between deltas so we only ever emit full
+        # ``BLOCK_FRAMES``-sized blocks to the speaker. Short blocks
+        # would be zero-padded by ``AudioIO._output_callback`` and
+        # produce audible clicks.
+        self._pcm_remainder: Any = None
 
         # Live connection state — kept in sync with what the supervisor
         # has most recently emitted. The session reads this to build
@@ -295,6 +321,13 @@ class UnmuteClient:
         # fresh stream (Ogg headers are emitted on the first
         # append_pcm call after construction).
         self._opus_writer = None
+
+        # V1 (AGORA-003) — symmetric reset for the decoder + the
+        # sub-block PCM remainder so a reconnect doesn't try to feed
+        # the new stream's Opus into the old decoder's state, and
+        # doesn't prepend stale samples to the first decoded block.
+        self._opus_reader = None
+        self._pcm_remainder = None
 
         self._connection_state = "disconnected"
 
@@ -525,7 +558,13 @@ class UnmuteClient:
             return
 
         if event_type == "response.audio.delta":
+            # V1 (AGORA-003) — the speaking-edge debounce and the
+            # PCM-to-speaker decode are both driven by this event.
+            # Keep them in this order so that the GUI's speaking
+            # indicator can light up while the first Opus packet is
+            # still in the decoder's framing latency (~20 ms).
             await self._on_audio_delta()
+            await self._handle_audio_payload(payload)
             return
 
         if event_type == "response.audio.done":
@@ -590,6 +629,103 @@ class UnmuteClient:
             return
         self._speaking = True
         await self._emit(SpeakingEvent(value=True))
+
+    # ------------------------------------------------------------------
+    # V1 (AGORA-003) — inbound TTS decode + speaker forwarding
+    # ------------------------------------------------------------------
+
+    async def _handle_audio_payload(self, payload: dict[str, Any]) -> None:
+        """Decode one inbound ``response.audio.delta`` payload and
+        forward decoded PCM blocks to the speaker sink.
+
+        The Opus stream is *not* framed per-delta — Unmute hands us
+        whatever Ogg/Opus bytes are ready, and ``sphn.OpusStreamReader``
+        returns the decoded float32 samples for whatever frames are
+        now complete. We carry sub-block remainders across deltas so
+        the speaker callback never receives short blocks (which would
+        be zero-padded and click audibly).
+
+        The sphn calls block (Rust through PyO3 with the GIL released);
+        run them via ``asyncio.to_thread`` to keep the event loop
+        responsive, matching the pattern in :meth:`send_audio`.
+        """
+        if self._on_audio is None:
+            return
+        delta = payload.get("delta")
+        if not delta or not isinstance(delta, str):
+            return
+        try:
+            opus_bytes = base64.b64decode(delta)
+        except (ValueError, TypeError):
+            logger.debug(
+                "voice-audio: malformed response.audio.delta base64 — dropped"
+            )
+            return
+        if not opus_bytes:
+            return
+
+        # Lazy-init the decoder. 24 kHz matches both the encoder and
+        # AudioIO's sample rate. The reader is cheap (~us); init on
+        # first delta so tests that don't exercise this path don't
+        # pay anything.
+        import numpy as np
+        if self._opus_reader is None:
+            import sphn  # type: ignore[import-untyped]
+            self._opus_reader = sphn.OpusStreamReader(24_000)
+
+        # NOTE on sphn API: on the pinned version, ``append_bytes``
+        # returns the float32 PCM that was decoded as a result of the
+        # input bytes (one combined call — no separate ``read_pcm()``
+        # drain). Calling ``append_bytes(b"")`` afterwards returns an
+        # empty array; we don't loop on it.
+        pcm_f32 = await asyncio.to_thread(
+            self._opus_reader.append_bytes, opus_bytes,
+        )
+        if pcm_f32.size == 0:
+            return
+
+        # float32 [-1, 1] → int16 with clipping. Multiplying by
+        # 32768.0 matches the encoder's ``int16 / 32768.0`` round-trip
+        # so the gain is unity end-to-end; clip to int16 range to
+        # absorb the [-1, +1) → ±32768 over-range at the top end.
+        pcm_i16 = np.clip(
+            pcm_f32 * 32768.0, -32768, 32767,
+        ).astype(np.int16)
+
+        # Prepend any sub-block remainder from the previous delta so a
+        # 320-sample tail from delta N and a 600-sample head from
+        # delta N+1 combine into a single 920-sample buffer →
+        # one 800-sample block emitted, 120 carried again.
+        if (
+            self._pcm_remainder is not None
+            and self._pcm_remainder.size > 0
+        ):
+            pcm_i16 = np.concatenate([self._pcm_remainder, pcm_i16])
+
+        # Split into BLOCK_FRAMES (800) sample chunks. Anything below
+        # one full block is carried for next time. We import the block
+        # constant here to keep this module's import surface minimal
+        # in the no-audio-path case.
+        from agora.voice_audio.audio_io import BLOCK_FRAMES
+        n_blocks = pcm_i16.size // BLOCK_FRAMES
+        for i in range(n_blocks):
+            block = pcm_i16[i * BLOCK_FRAMES:(i + 1) * BLOCK_FRAMES]
+            try:
+                self._on_audio(block.tobytes())
+            except Exception:
+                # Sink is operator-supplied — isolate it. A crash in
+                # the speaker queue should not kill the recv loop.
+                logger.exception(
+                    "voice-audio: on_audio sink raised"
+                )
+
+        # Carry the trailing < BLOCK_FRAMES samples. ``.copy()`` so
+        # the underlying buffer isn't held across the next concat.
+        remainder_start = n_blocks * BLOCK_FRAMES
+        if remainder_start < pcm_i16.size:
+            self._pcm_remainder = pcm_i16[remainder_start:].copy()
+        else:
+            self._pcm_remainder = None
 
     async def _on_audio_done(self) -> None:
         """Falling edge — immediate, no debounce. Cancels any pending

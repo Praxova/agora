@@ -42,7 +42,15 @@ BLOCK_FRAMES = 800  # 800 / 24000 ≈ 33.3 ms
 
 # Bounded queue depths. Backpressure: drop-oldest with a counter.
 _INPUT_QUEUE_MAX = 50   # ~1.6 s of audio at 33 ms blocks
-_OUTPUT_QUEUE_MAX = 50
+# V1 (AGORA-003) — output queue deepened to ≈16 s. Unmute's TTS
+# decoder bursts faster than real-time playback (~3-5× speed for
+# short utterances), and the prior 50-block ceiling (1.6 s)
+# overflowed within a sentence — the drop-oldest fallback silently
+# trimmed the START of every reply. 500 blocks fits a full multi-
+# sentence response without dropping; the operator hears every word
+# from "Let" through "?" with the same drop-oldest backstop in
+# place for the genuinely pathological case.
+_OUTPUT_QUEUE_MAX = 500
 
 # Int16 full-scale reference for RMS → 0–1 normalisation.
 _INT16_FULL_SCALE = 32767.0

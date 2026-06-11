@@ -162,10 +162,18 @@ class Session:
 
             self.audio_io.on_level = _on_level
 
-            # Connect to Unmute (single attempt in 7.6a-1).
+            # Connect to Unmute. V1 (AGORA-003) — pass
+            # ``audio_io.enqueue_output`` so inbound TTS audio reaches
+            # the speaker. ``enqueue_output`` is a plain thread-safe
+            # sync method (``queue.put_nowait`` with drop-oldest), so
+            # calling it from the recv-loop coroutine is fine — no
+            # event-loop hop required. Without this sink the
+            # speaker queue stays empty and the operator hears
+            # silence even when ``speaking=true`` events fire.
             self._unmute = UnmuteClient(
                 self.unmute_url,
                 emit_event=self.emit_event,
+                on_audio=self.audio_io.enqueue_output,
             )
             self._connection = "connecting"
             ok = await self._unmute.connect(agent_id, voice_id)

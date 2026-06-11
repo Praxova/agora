@@ -279,7 +279,14 @@ class TestAudioIO:
     def test_enqueue_output_drop_oldest_on_overflow(self):
         _stub_sounddevice()
         io = AudioIO()
-        for i in range(60):
+        # V1 (AGORA-003) bumped the output queue ceiling from 50 to
+        # 500 to absorb Unmute's faster-than-realtime TTS bursts.
+        # Read the live constant so this test tracks the bump
+        # automatically and overflow is still verifiable on a future
+        # change. We push (ceiling + 50) blocks; the drop-oldest
+        # backstop still has to fire — that's the contract under test.
+        from agora.voice_audio.audio_io import _OUTPUT_QUEUE_MAX
+        for i in range(_OUTPUT_QUEUE_MAX + 50):
             io.enqueue_output(bytes([i & 0xFF]) * (BLOCK_FRAMES * 2))
         assert io.stats.output_frames_dropped > 0
 
@@ -344,9 +351,13 @@ class _StubUnmuteClient:
 
     instances: list[_StubUnmuteClient] = []
 
-    def __init__(self, url, *, emit_event):
+    def __init__(self, url, *, emit_event, on_audio=None):
+        # V1 (AGORA-003) — session.py now passes ``on_audio``;
+        # stub accepts and stashes it so tests can assert the
+        # speaker wiring was set up.
         self.url = url
         self.emit_event = emit_event
+        self.on_audio = on_audio
         self.connect_result = True
         self.connect_calls: list[tuple[str, str]] = []
         self.send_command_calls: list[dict] = []
@@ -1188,5 +1199,183 @@ class TestUnmuteClientAudioFraming:
         # reconnect uses it.
         assert uc_fixture.client._voice_id == "voice-y"
         await uc_fixture.client.close()
+
+
+# ===========================================================================
+# V1 (AGORA-003) — inbound TTS decode + speaker forwarding
+# ===========================================================================
+#
+# Pre-V1 the 7.7c E2E checked that ``response.audio.delta`` events
+# arrived in the harness, but it never asserted the OUTPUT QUEUE got
+# fed — which is why the human heard silence even when ``speaking=true``
+# fired. These tests close that gap: a synthetic Opus payload must
+# reach the speaker sink as full-block PCM.
+# ===========================================================================
+
+
+def _encode_pcm_to_opus(samples_f32):
+    """Round-trip helper: float32 PCM at 24 kHz → Ogg/Opus bytes
+    using sphn's writer, the same encoder UnmuteClient.send_audio
+    uses for the outbound side. Returns the full encoded stream."""
+    import sphn  # type: ignore[import-untyped]
+    writer = sphn.OpusStreamWriter(24_000)
+    chunks = []
+    block = 800
+    for i in range(0, samples_f32.size, block):
+        seg = samples_f32[i:i + block].astype("float32", copy=False)
+        out = writer.append_pcm(seg)
+        if out:
+            chunks.append(out)
+    return b"".join(chunks)
+
+
+class TestUnmuteClientInboundAudio:
+
+    @pytest.mark.asyncio
+    async def test_response_audio_delta_decodes_into_speaker_sink(
+        self,
+    ):
+        """A synthetic ``response.audio.delta`` carrying valid Opus
+        must reach the ``on_audio`` callback as 1600-byte (800-sample
+        int16) blocks. This is the contract V1 establishes — without
+        it, TTS frames decode nowhere and the operator hears nothing."""
+        import base64
+        import numpy as np
+        from agora.voice_audio import unmute_client as uc_mod
+
+        sr = 24_000
+        duration_s = 0.5  # ~12000 samples → many 800-sample blocks
+        t = np.arange(int(sr * duration_s), dtype=np.float32) / sr
+        sine = (0.3 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32)
+        opus_bytes = _encode_pcm_to_opus(sine)
+        assert opus_bytes, "fixture sanity: writer produced no Opus"
+
+        captured: list[bytes] = []
+
+        async def _emit(_ev):
+            return
+
+        client = uc_mod.UnmuteClient(
+            "ws://test/v1/realtime",
+            emit_event=_emit,
+            on_audio=captured.append,
+        )
+
+        payload = {
+            "type": "response.audio.delta",
+            "delta": base64.b64encode(opus_bytes).decode("ascii"),
+        }
+        await client._dispatch_inbound(payload)
+
+        assert captured, (
+            "expected at least one PCM block on the speaker sink; "
+            "got none — V1 regressed"
+        )
+        # Block size contract: every emitted block is exactly
+        # BLOCK_FRAMES samples (800) × 2 bytes (int16) = 1600 bytes.
+        assert all(len(b) == 1600 for b in captured), (
+            f"block sizes: {[len(b) for b in captured]}"
+        )
+
+        # Length sanity: the decoded total should recover a non-
+        # trivial fraction of the input. Opus is lossy + has framing
+        # latency, so we don't assert exact equality — only that we
+        # got meaningfully MORE than zero and not absurdly more than
+        # the input. Round-trip empirically lands ~96% of input
+        # samples for short streams (the encoder withholds ~480
+        # samples of lookahead on the final flush).
+        total_samples = (sum(len(b) for b in captured) // 2)
+        in_samples = int(sr * duration_s)
+        assert total_samples >= int(in_samples * 0.5), (
+            f"recovered {total_samples} of {in_samples} input samples — "
+            "too lossy, decode path is probably wrong"
+        )
+        assert total_samples <= in_samples + 800, (
+            f"recovered {total_samples} vs {in_samples} in — "
+            "decoder over-produced, probably a frame-doubling bug"
+        )
+
+        # Cleanup — releases the decoder.
+        await client.close()
+        # close() must drop the lazy reader + remainder so a fresh
+        # session starts clean. This is the bit that broke between
+        # 7.7c's silence-tail fix and V1: without resetting the
+        # decoder, a reconnect's first Opus packet was fed into the
+        # OLD decoder's framing state and decoded to garbage.
+        assert client._opus_reader is None
+        assert client._pcm_remainder is None
+
+    @pytest.mark.asyncio
+    async def test_response_audio_delta_yields_multiple_blocks(
+        self,
+    ):
+        """A decoded payload of N >> 800 samples must yield multiple
+        BLOCK_FRAMES-sized blocks — not one giant frame, not a single
+        block with the remainder silently truncated. This guards the
+        sub-block buffering logic against the easy off-by-one where
+        we emit one block per delta and lose everything else."""
+        import base64
+        import numpy as np
+        from agora.voice_audio import unmute_client as uc_mod
+
+        sr = 24_000
+        # 2 seconds → ~48000 samples → at least ~57 blocks of 800.
+        t = np.arange(2 * sr, dtype=np.float32) / sr
+        ramp = (0.5 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32)
+        opus_bytes = _encode_pcm_to_opus(ramp)
+
+        captured: list[bytes] = []
+
+        async def _emit(_ev):
+            return
+
+        client = uc_mod.UnmuteClient(
+            "ws://test/v1/realtime",
+            emit_event=_emit,
+            on_audio=captured.append,
+        )
+
+        payload = {
+            "type": "response.audio.delta",
+            "delta": base64.b64encode(opus_bytes).decode("ascii"),
+        }
+        await client._dispatch_inbound(payload)
+
+        # Should be many blocks — not 1, not 2.
+        assert len(captured) >= 20, (
+            f"expected ≥20 blocks from a 2s utterance, got {len(captured)} "
+            "— sub-block buffering is probably truncating"
+        )
+        # Every block still 1600 bytes.
+        assert all(len(b) == 1600 for b in captured)
+
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_response_audio_delta_without_sink_is_silent_noop(
+        self,
+    ):
+        """When no ``on_audio`` is supplied, the delta must be a
+        no-op — no decode, no buffer allocation, no crash. Guards
+        the path used by tests/tooling that don't care about audio."""
+        from agora.voice_audio import unmute_client as uc_mod
+
+        async def _emit(_ev):
+            return
+
+        client = uc_mod.UnmuteClient(
+            "ws://test/v1/realtime",
+            emit_event=_emit,
+            on_audio=None,
+        )
+        payload = {
+            "type": "response.audio.delta",
+            "delta": "AAAA",   # not real opus; must not be touched
+        }
+        await client._dispatch_inbound(payload)
+        # Decoder never lazy-inited because we bail before touching sphn.
+        assert client._opus_reader is None
+        assert client._pcm_remainder is None
+        await client.close()
 
 
