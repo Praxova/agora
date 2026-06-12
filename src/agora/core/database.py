@@ -664,6 +664,54 @@ class Database:
                 return await conn.fetchval(query, *args, column=column)
         return await self._dispatch(_do())
 
+    # -----------------------------------------------------------------
+    # Conversation watermark queries — F3 (open-mic live reply display)
+    #
+    # The GUI's ChatWidget polls the conversations table at ~1.5 s
+    # cadence while OPEN_MIC is active because the agent's reply text
+    # never transits Unmute (only the spoken channel does) and is
+    # therefore not visible on the audio-service event stream. The
+    # idx_conv_agent index (agent_id, timestamp) keeps both queries
+    # cheap; PRIMARY KEY id is implicitly indexed by Postgres.
+    # -----------------------------------------------------------------
+
+    async def get_latest_conversation_id(
+        self, agent_id: str,
+    ) -> int | None:
+        """Return the MAX(id) of conversations for ``agent_id``, or
+        ``None`` if the agent has no history yet. Used by the GUI to
+        initialise its poll watermark after :func:`load_history`."""
+        return await self.fetchval(
+            "SELECT MAX(id) FROM conversations WHERE agent_id = $1",
+            agent_id,
+        )
+
+    async def get_conversation_since(
+        self, agent_id: str, after_id: int | None,
+    ) -> list[dict[str, Any]]:
+        """Return every conversation row for ``agent_id`` with id
+        strictly greater than ``after_id``, oldest first.
+
+        When ``after_id`` is ``None`` (no watermark yet), returns the
+        full history — callers that don't want that should initialise
+        the watermark first via :meth:`get_latest_conversation_id`.
+
+        Each row is a dict with ``id``, ``role``, ``content``,
+        ``timestamp`` keys. ``metadata`` is intentionally NOT included
+        — the GUI's display path doesn't need attachment context (it
+        renders the conversation text only), and excluding it keeps
+        the row size small at the ~1.5 s poll cadence.
+        """
+        watermark = -1 if after_id is None else after_id
+        rows = await self.fetch(
+            """SELECT id, role, content, timestamp
+               FROM conversations
+               WHERE agent_id = $1 AND id > $2
+               ORDER BY id ASC""",
+            agent_id, watermark,
+        )
+        return [dict(r) for r in rows]
+
     async def cleanup_test(self) -> None:
         """Drop all tables — used by test fixtures for clean isolation.
 

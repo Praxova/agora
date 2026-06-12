@@ -37,14 +37,92 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import re
+
 from agora.core.attachments import Attachment, AttachmentManager
 from agora.ui.widgets.voice_controls import RecordingIndicator
+from agora.voice import parse_voice_summary
 
 if TYPE_CHECKING:
     from agora.core.models import AgentConfig
     from agora.core.orchestrator import Orchestrator
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# F3 (open-mic live reply display) — pure helpers
+# ---------------------------------------------------------------------------
+#
+# These run on every poll tick + on the speaking(False) edge, so they
+# must be cheap and side-effect-free. Tested directly in
+# tests/unit/test_chat_widget_voice_display.py without spinning up Qt.
+# ---------------------------------------------------------------------------
+
+
+_AUX_VOICE_TAG_RE = re.compile(
+    r"<voice_(ack|progress)>(.*?)</voice_\1>",
+    re.DOTALL,
+)
+
+
+def _strip_aux_voice_tags(text: str) -> str:
+    """Remove ``<voice_ack>`` / ``<voice_progress>`` tags AND their
+    content. :func:`parse_voice_summary` only strips ``<voice_summary>``
+    (Phase 5 regex compatibility); for the chat-display path we want
+    no visible voice markup at all."""
+    return _AUX_VOICE_TAG_RE.sub("", text)
+
+
+def _extract_first_aux_voice_payload(text: str) -> str | None:
+    """Return the first ``<voice_ack>`` or ``<voice_progress>`` body
+    (whichever comes first) for use as a fallback when there is no
+    summary AND no body text outside any voice tag. Returns ``None``
+    when no such tag exists. Whitespace-stripped."""
+    m = _AUX_VOICE_TAG_RE.search(text)
+    return m.group(2).strip() if m else None
+
+
+def _compute_display_text(row: dict) -> str | None:
+    """Return the text to render for one conversation row, or
+    ``None`` to skip rendering (still advance the watermark).
+
+    Rules:
+      - Non-assistant rows return ``None`` — user transcript bubbles
+        are already produced by the audio service's transcript_final
+        event, and re-rendering them from the DB would duplicate.
+      - Empty / non-string content returns ``None``.
+      - Otherwise: strip ``<voice_summary>`` via
+        :func:`parse_voice_summary` and also strip
+        ``<voice_ack>``/``<voice_progress>`` so a fully-tagged reply
+        does not render as literal markup.
+      - If the stripped display text is empty (tags-only reply), fall
+        back in order: spoken summary, then ack/progress body — every
+        turn leaves a visible trace.
+    """
+    if row.get("role") != "assistant":
+        return None
+    content = row.get("content")
+    if not isinstance(content, str) or not content:
+        return None
+    display, voice = parse_voice_summary(content)
+    display = _strip_aux_voice_tags(display).strip()
+    if display:
+        return display
+    # Tags-only reply. parse_voice_summary's "voice" return is the
+    # spoken summary when a <voice_summary> closed; for short
+    # tag-only replies (no summary at all) it falls back to the WHOLE
+    # text, which can still contain <voice_ack> markup. Strip aux
+    # tags here too so we never surface literal voice_ack/progress
+    # markup as a fallback.
+    if voice:
+        v = _strip_aux_voice_tags(voice).strip()
+        if v:
+            return v
+    aux = _extract_first_aux_voice_payload(content)
+    if aux:
+        return aux
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -306,6 +384,20 @@ class ChatWidget(QWidget):
         self._orchestrator = orchestrator
         self._runtime = None  # Lazy — created on first send
         self._is_streaming = False
+
+        # F3 — open-mic live reply display via conversation watermark
+        # poll. The agent's reply text never transits Unmute in voice
+        # mode (only the spoken channel does), so Postgres is the only
+        # complete source. ``_last_conv_id`` is initialised once per
+        # widget lifetime after the first ``load_history`` so replies
+        # that landed while voice was off still render when polling
+        # resumes; ``_db_poll_timer`` runs only while OPEN_MIC is
+        # active; ``_db_refresh_inflight`` is a re-entrancy guard
+        # against a slow refresh tick still running when the next one
+        # fires.
+        self._last_conv_id: int | None = None
+        self._db_poll_timer: QTimer | None = None
+        self._db_refresh_inflight: bool = False
 
         # Phase 7.6b-2: shared subprocess lifecycle manager for the
         # audio service. MainWindow passes one instance to every chat
@@ -1094,6 +1186,26 @@ class ChatWidget(QWidget):
         await self._ensure_runtime()
         history = await self._runtime.load_history()
 
+        # F3 — seed the conversation watermark exactly once per widget
+        # lifetime. Anything already on screen now is "below the line";
+        # subsequent ``_refresh_from_db`` calls will only consider rows
+        # whose ``id`` is strictly greater than this. Crucially we do
+        # NOT re-init on later OPEN_MIC toggles: a persisted watermark
+        # means replies that landed while voice was off still render
+        # when the next poll resumes.
+        if self._last_conv_id is None:
+            try:
+                self._last_conv_id = (
+                    await self._orchestrator.db.get_latest_conversation_id(
+                        self._agent_id,
+                    )
+                )
+            except Exception:
+                logger.exception(
+                    "F3: failed to seed conversation watermark "
+                    "for %s", self._agent_id,
+                )
+
         for turn in history:
             content = turn["content"]
             role = turn["role"]
@@ -1265,6 +1377,23 @@ class ChatWidget(QWidget):
             self._input.setFocus()
             self._update_msg_count()
             self._update_context_bar()
+            # F3 — bump the watermark past this exchange so the OPEN_MIC
+            # poller never re-renders bubbles the widget itself just
+            # streamed. Done in the finally block so even an error-path
+            # exit (where the widget added a "⚠ Error" bubble for the
+            # user turn that DID persist) doesn't leave a stale
+            # watermark behind.
+            try:
+                self._last_conv_id = (
+                    await self._orchestrator.db.get_latest_conversation_id(
+                        self._agent_id,
+                    )
+                )
+            except Exception:
+                logger.exception(
+                    "F3: failed to bump watermark after typed turn "
+                    "for %s", self._agent_id,
+                )
 
     # -----------------------------------------------------------------
     # Voice: push-to-talk and TTS
@@ -1296,8 +1425,15 @@ class ChatWidget(QWidget):
         # Drive the OPEN_MIC ↔ audio-service transition.
         if self._voice_mode == VoiceMode.OPEN_MIC:
             asyncio.ensure_future(self._start_voice_session())
+            # F3 — start the DB poll only while OPEN_MIC is active.
+            # Stopped on leaving OPEN_MIC and on widget destruction (the
+            # timer is parented to ``self`` via ``_ensure_db_poll_timer``
+            # so Qt tears it down automatically).
+            self._ensure_db_poll_timer().start(1500)
         elif prev == VoiceMode.OPEN_MIC:
             asyncio.ensure_future(self._stop_voice_session())
+            if self._db_poll_timer is not None:
+                self._db_poll_timer.stop()
 
         logger.info(
             "Voice mode for %s → %s",
@@ -1492,8 +1628,110 @@ class ChatWidget(QWidget):
             )
 
     def _on_voice_speaking(self, value: bool) -> None:
-        """Show or hide the small '🔊 speaking' badge."""
+        """Show or hide the small '🔊 speaking' badge.
+
+        F3: a falling edge (speaking → False) means the agent has
+        finished an utterance. The runtime persists the turn BEFORE
+        TTS playback completes, so the row is already in the DB by
+        the time this fires — trigger an immediate refresh rather
+        than waiting up to 1.5 s for the next poll tick. Rising edges
+        (speaking → True) are ignored: there's nothing new in the DB
+        yet at the start of an utterance.
+        """
         self._speaking_label.setVisible(bool(value))
+        if not value:
+            asyncio.ensure_future(self._refresh_from_db())
+
+    # -----------------------------------------------------------------
+    # F3 — open-mic live reply display
+    # -----------------------------------------------------------------
+
+    def _ensure_db_poll_timer(self) -> QTimer:
+        """Create the QTimer on first OPEN_MIC entry, lazily, so widgets
+        that never enter OPEN_MIC pay nothing. Parented to ``self`` so
+        Qt destroys it with the widget — there's no manual cleanup path
+        beyond the explicit ``stop()`` on leaving OPEN_MIC."""
+        if self._db_poll_timer is None:
+            timer = QTimer(self)
+            timer.setInterval(1500)
+            timer.timeout.connect(self._on_db_poll_tick)
+            self._db_poll_timer = timer
+        return self._db_poll_timer
+
+    def _on_db_poll_tick(self) -> None:
+        """QTimer hook — schedule a refresh unless one is already in
+        flight or a typed turn is streaming. Re-entrancy and streaming
+        coexistence are the two ways the watermark could double-advance
+        and re-render an exchange, so we belt-and-suspenders both."""
+        if self._db_refresh_inflight or self._is_streaming:
+            return
+        asyncio.ensure_future(self._refresh_from_db())
+
+    async def _refresh_from_db(self) -> None:
+        """Drain conversation rows newer than the watermark, render any
+        assistant turns, advance the watermark over every row.
+
+        Called from the QTimer tick AND from the speaking(False) edge.
+        Both entry points share the in-flight guard; the speaking-edge
+        path additionally yields if the typed-message handler is
+        streaming so the widget never renders the same exchange twice.
+        """
+        if self._db_refresh_inflight or self._is_streaming:
+            return
+        if self._runtime is None:
+            return
+        self._db_refresh_inflight = True
+        try:
+            try:
+                rows = await self._orchestrator.db.get_conversation_since(
+                    self._agent_id, self._last_conv_id,
+                )
+            except Exception:
+                logger.exception(
+                    "F3: get_conversation_since failed for %s",
+                    self._agent_id,
+                )
+                return
+
+            rendered = 0
+            for row in rows:
+                # Advance the watermark over EVERY row, even ones we
+                # decide not to render — otherwise a stuck non-
+                # assistant row would re-fetch forever.
+                row_id = row.get("id")
+                if isinstance(row_id, int):
+                    self._last_conv_id = row_id
+                display = _compute_display_text(row)
+                if display is None:
+                    continue
+                self._add_message_bubble("assistant", display)
+                rendered += 1
+
+            if rendered == 0:
+                return
+
+            # F3: re-sync the GUI runtime's in-memory _history. The
+            # voice turns ran in the SHIM process's runtime — our local
+            # runtime's _history is stale, so a typed follow-up would
+            # send context that omits the voice exchange.
+            # ``AgentRuntime.load_history`` replaces _history wholesale
+            # (verified at runtime.py:573 — `self._history = []` then
+            # appends), so calling it directly is the replace-semantics
+            # path the spec asks for.
+            if not self._is_streaming:
+                try:
+                    await self._runtime.load_history()
+                except Exception:
+                    logger.exception(
+                        "F3: runtime history re-sync failed for %s",
+                        self._agent_id,
+                    )
+
+            self._scroll_to_bottom()
+            self._update_msg_count()
+            self._update_context_bar()
+        finally:
+            self._db_refresh_inflight = False
 
     def _on_voice_transcript_final(self, text: str) -> None:
         """Render a finalised STT transcript as a user-turn bubble.

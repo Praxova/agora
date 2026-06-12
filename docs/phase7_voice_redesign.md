@@ -706,6 +706,22 @@ The work decomposes into seven sub-phases. Each is sized for a single Claude Cod
 
 **Phase 7 is closed; the audio path is now measured-not-blind.** First live run on the RTX 5080 stack against the brief test agent produced `ttfa_s = 6.76 s`, `tts_s = 11.28 s`, `speaking_false_within_budget = true`. Numbers recorded in `tests/integration/reports/voice_e2e_latency.json` and tabulated in `docs/VOICE_TUNING.md`.
 
+### Post-Phase-7 voice sprint (June 2026) — boundary fixes
+
+Operator-found issues at the GUI ↔ shim ↔ Unmute boundaries that the
+in-harness 7.7c E2E test did not surface. Tracked outside the §11
+status table because they are integration issues, not Phase 7 scope
+gaps. Source code is the ground truth — the rest of this doc may
+drift from these fixes; trust the diffs first.
+
+| ID | Date | Fix | Commit |
+|----|------|-----|--------|
+| V1 (AGORA-003) | 2026-06-11 | Wired the dead TTS output leg. ``UnmuteClient`` was discarding ``response.audio.delta`` payloads; ``audio_io.enqueue_output`` had no production callers. Added an ``on_audio`` sink, Ogg/Opus → PCM decode via ``sphn.OpusStreamReader.append_bytes``, BLOCK_FRAMES-sized block emission with sub-block carry. ``_OUTPUT_QUEUE_MAX`` 50 → 500. | `284540f` |
+| V1-debug | 2026-06-12 | ``agora voice-audio --log-file PATH`` + GUI subprocess launcher passes ``~/.cache/agora/voice-audio.log`` by default. Truncated on every start; let operator ``tail -f`` voice-service output without the Discord MCP notification-validation spam interleaved into the GUI's stderr. | `f0c5a02` |
+| F1 | 2026-06-12 | Stale ``voice-audio`` process predating V1 (the GUI's lifecycle reused an operator-managed instance from before the V1 build). Restart-only, no code change. | — |
+| F2 | 2026-06-12 | The pinned Unmute commit ``4f1e394`` cannot send ``extra_body.voice_mode``, so the shim never received the flag and the runtime treated turns as non-voice. Added ``AGORA_VOICE_SHIM_FORCE_VOICE_MODE`` (default-on via ``scripts/voice_stack_env.sh``) so the shim assumes voice when the agent has voice configured. | `b993253` |
+| F3 | 2026-06-12 | Live display of agent replies in OPEN_MIC. The shim drops display text at the SSE boundary by design (Unmute only ever receives the spoken channel), the audio service intentionally ignores ``response.text.delta``, and the GUI control protocol has no agent-text event — so the assistant bubble was only visible after a GUI restart via ``load_history``. **Display leg shipped as a GUI-side DB-refresh** in ChatWidget: a watermark seeded after the initial ``load_history`` plus a ``QTimer`` (~1500 ms cadence, started only while OPEN_MIC is active, with a speaking→False immediate-refresh trigger) drives ``Database.get_conversation_since`` and renders new assistant rows. **The control protocol is intentionally unchanged** — a streaming ``agent_text`` event could only ever carry the spoken channel and would not be the complete-display source we need. | this commit |
+
 First runs of the two ancillary harnesses (2026-06-10):
 
 - **`scripts/voice_stress.py`**: clean. 13/15 turns succeeded, FD delta = 0 across 5 minutes, mid-session Unmute restart absorbed by the reconnect supervisor (turn 9 succeeded at t+160s, 10 s after the restart). Two early-turn failures were timeout-driven (engineering-manager verbosity), not reconnect-driven.
