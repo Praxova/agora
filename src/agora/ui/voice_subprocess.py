@@ -202,7 +202,10 @@ class VoiceServiceLifecycle:
 
         self._state.pid = proc.pid
         self._state.gui_launched = True
-        logger.info("voice-audio: launched as PID %d", proc.pid)
+        logger.info(
+            "voice-audio: launched as PID %d (log → %s)",
+            proc.pid, self._log_file_path(),
+        )
 
     def _build_command(self) -> list[str]:
         """The argv for spawning the audio service.
@@ -217,16 +220,25 @@ class VoiceServiceLifecycle:
         ``agora.cli.main`` as a regular module — the two end up with
         SEPARATE ``cli`` Click groups and the sub-command isn't found.
         See commit message for the full trace.
+
+        Adds ``--log-file <path>`` so the audio service writes a
+        ``tail``-able log file at :func:`_log_file_path` — without it,
+        voice-service log records vanish into the GUI's stderr along
+        with whatever else (Discord MCP notification spam, Qt
+        warnings, etc.) is printing there.
         """
+        log_file = self._log_file_path()
+        common_tail = [
+            "voice-audio",
+            "--host", self._host,
+            "--port", str(self._port),
+            "--log-file", log_file,
+        ]
+
         import shutil
         agora_script = shutil.which("agora")
         if agora_script:
-            return [
-                agora_script,
-                "voice-audio",
-                "--host", self._host,
-                "--port", str(self._port),
-            ]
+            return [agora_script, *common_tail]
         # Fallback: import-and-call form using the current interpreter.
         # This loads agora.cli.main as a regular module, so the
         # side-effect import at the bottom of main.py registers
@@ -235,10 +247,29 @@ class VoiceServiceLifecycle:
             sys.executable,
             "-c",
             "from agora.cli.main import cli; cli()",
-            "voice-audio",
-            "--host", self._host,
-            "--port", str(self._port),
+            *common_tail,
         ]
+
+    @staticmethod
+    def _log_file_path() -> str:
+        """Where the GUI-launched audio service writes its log.
+
+        XDG-compliant: ``$XDG_CACHE_HOME/agora/voice-audio.log`` when
+        the env var is set, else ``~/.cache/agora/voice-audio.log``.
+        The CLI truncates the file on every start, so each GUI
+        session's log stands alone — no rotation needed.
+
+        Parent directory is created here (not in the CLI) so a
+        ``FileHandler`` open failure in the child is purely a
+        permission / disk issue, not a "missing directory" race.
+        """
+        from pathlib import Path
+        cache_root = os.environ.get("XDG_CACHE_HOME") or str(
+            Path.home() / ".cache"
+        )
+        log_dir = Path(cache_root) / "agora"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        return str(log_dir / "voice-audio.log")
 
     async def _terminate_subprocess(self, pid: int) -> None:
         """SIGTERM the subprocess; wait up to grace; SIGKILL if needed.

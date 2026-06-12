@@ -87,6 +87,20 @@ def _parse_device(value: str | None) -> int | str | None:
     "mono int16) into the audio pipeline. Intended for offline E2E "
     "smoke; production paths use the real mic.",
 )
+@click.option(
+    "--log-file",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help="Path to a file the audio service writes its log into. The "
+    "file is TRUNCATED on every start, so each session stands alone "
+    "and `tail -f` shows only the current run. When unset, logs only "
+    "go to stderr (inherited from the launcher). The GUI's subprocess "
+    "launcher passes ~/.cache/agora/voice-audio.log by default — see "
+    "`agora.ui.voice_subprocess._log_file_path` — so the operator can "
+    "isolate the voice service's output from anything else printing "
+    "to the GUI's terminal (e.g. the Discord MCP server's notification "
+    "validation spam). Stays unset on the operator-managed path.",
+)
 def voice_audio(
     host: str,
     port: int,
@@ -94,6 +108,7 @@ def voice_audio(
     input_device: str | None,
     output_device: str | None,
     inject_pcm: str | None,
+    log_file: str | None,
 ) -> None:
     """Run the audio I/O service.
 
@@ -107,6 +122,38 @@ def voice_audio(
     except StartupConfigurationError as exc:
         click.echo(f"voice-audio refusing to start: {exc}", err=True)
         sys.exit(1)
+
+    # V1+ debug ergonomics — when launched by the GUI's subprocess
+    # manager, write a copy of every log record to a dedicated file so
+    # the operator can `tail -f` it without the GUI's other stderr
+    # (MCP notification validation warnings from the Discord server,
+    # etc.) drowning it out. Truncated on every start: each session's
+    # log stands alone. Stderr keeps working — the FileHandler is
+    # additive on top of `cli.main`'s basicConfig StreamHandler.
+    if log_file is not None:
+        from pathlib import Path
+        log_path = Path(log_file)
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            file_handler = logging.FileHandler(
+                log_path, mode="w", encoding="utf-8",
+            )
+            file_handler.setFormatter(logging.Formatter(
+                "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+            ))
+            root = logging.getLogger()
+            root.addHandler(file_handler)
+            # cli.main's basicConfig sets INFO; honour it as a floor so
+            # a future `--debug` on the parent group lowers the bar.
+            if root.level == logging.NOTSET or root.level > logging.INFO:
+                root.setLevel(logging.INFO)
+            click.echo(f"voice-audio: log → {log_path} (truncated on start)")
+        except OSError as exc:
+            click.echo(
+                f"voice-audio: could not open log file {log_path}: {exc} "
+                "(falling back to stderr only)",
+                err=True,
+            )
 
     click.echo(
         f"Starting Agora voice-audio on ws://{host}:{port}/control "

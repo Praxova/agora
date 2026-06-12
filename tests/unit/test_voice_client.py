@@ -497,6 +497,50 @@ class TestVoiceServiceLifecycleCommand:
         assert "voice-audio" in cmd
         assert "-m" not in cmd
 
+    def test_command_includes_log_file_argument(
+        self, monkeypatch, tmp_path,
+    ):
+        """The GUI launcher always passes ``--log-file <path>`` so the
+        voice service can be tail'd in isolation from the GUI's own
+        stderr (Discord MCP spam, Qt warnings, etc.). The path is
+        XDG-rooted at $XDG_CACHE_HOME/agora/voice-audio.log; we
+        redirect XDG_CACHE_HOME at the test so we don't touch the
+        operator's real cache."""
+        import shutil
+        monkeypatch.setattr(shutil, "which", lambda _name: "/fake/agora")
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+
+        lifecycle = VoiceServiceLifecycle(host="127.0.0.1", port=8003)
+        cmd = lifecycle._build_command()
+
+        assert "--log-file" in cmd, (
+            "command must always pass --log-file so voice logs are "
+            "isolated from the GUI's stderr"
+        )
+        idx = cmd.index("--log-file")
+        expected = str(tmp_path / "agora" / "voice-audio.log")
+        assert cmd[idx + 1] == expected, (
+            f"expected log path under XDG_CACHE_HOME; got {cmd[idx+1]}"
+        )
+        # And the cache directory must have been created so the child
+        # never races on mkdir.
+        assert (tmp_path / "agora").is_dir()
+
+    def test_log_file_path_defaults_under_home_cache_when_xdg_unset(
+        self, monkeypatch, tmp_path,
+    ):
+        """Without XDG_CACHE_HOME, the path falls back to
+        ~/.cache/agora/voice-audio.log (XDG default). We redirect HOME
+        so the test stays sandboxed."""
+        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        path = VoiceServiceLifecycle._log_file_path()
+        assert path == str(
+            tmp_path / ".cache" / "agora" / "voice-audio.log"
+        )
+        assert (tmp_path / ".cache" / "agora").is_dir()
+
 
 class TestVoiceServiceLifecycle:
 
