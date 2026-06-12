@@ -66,6 +66,12 @@ _BACKOFF_SCHEDULE_S: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
 # response.audio.done is NOT debounced (it's a definitive end).
 _SPEAKING_DEBOUNCE_S: float = 0.2
 
+# V2-diag — log a counter line every N decoded TTS blocks. At 800
+# samples per block / 24 kHz that's 33 ms per block, so 100 blocks
+# ≈ 3.3 s of audio. Tuned to keep the log readable: a 1-minute
+# utterance produces ~18 counter lines, not 1800.
+_DIAG_FRAME_LOG_INTERVAL: int = 100
+
 
 def _backoff_for_attempt(attempt: int) -> float:
     """Return the delay before attempt ``attempt`` (1-indexed). Caps
@@ -153,6 +159,21 @@ class UnmuteClient:
         # PCM to the speaker sink. Lazily constructed on the first
         # inbound delta.
         self._opus_reader: Any = None
+
+        # V2-diag — first-time-only INFO-log flags. V1 emitted nothing
+        # at INFO between "streams started" and "streams stopped", so
+        # a perfectly-working audio path was visually indistinguishable
+        # from a totally-no-op one in the log. These flags fire one
+        # log line each at each chokepoint so the next operator-side
+        # debug session can see EXACTLY where the path dies. Reset in
+        # :meth:`close` so a reconnect re-logs from scratch — same
+        # pattern as the lazy reader/writer.
+        self._logged: dict[str, bool] = {}
+        # V2-diag — periodic counter for decoded TTS blocks. Logged
+        # every ``_DIAG_FRAME_LOG_INTERVAL`` blocks while the audio
+        # path is hot, so the log shows ongoing activity without
+        # ballooning at 30 Hz. Reset on close.
+        self._diag_decoded_block_count: int = 0
 
         # V1 (AGORA-003) — short-tail of int16 PCM samples carried
         # between deltas so we only ever emit full
@@ -275,6 +296,17 @@ class UnmuteClient:
             voice_id=voice_id,
         ))
 
+        # V2-diag — proof of life on the WS leg. If this never appears
+        # in the log, the recv loop never starts and nothing else
+        # below can fire either.
+        if not self._logged.get("handshake"):
+            self._logged["handshake"] = True
+            logger.info(
+                "voice-audio: Unmute handshake complete "
+                "(agent=%s voice=%s url=%s)",
+                agent_id, voice_id, self._unmute_url,
+            )
+
         self._supervisor_task = asyncio.create_task(
             self._supervisor_loop(),
             name=f"voice-audio-unmute-supervisor-{agent_id}",
@@ -329,6 +361,13 @@ class UnmuteClient:
         self._opus_reader = None
         self._pcm_remainder = None
 
+        # V2-diag — clear the first-time flags + counter so a
+        # reconnect re-logs every chokepoint from scratch. Without
+        # this, a session that fails on the second turn would look
+        # like the first turn never happened.
+        self._logged.clear()
+        self._diag_decoded_block_count = 0
+
         self._connection_state = "disconnected"
 
     async def send_audio(self, pcm: bytes) -> None:
@@ -381,6 +420,17 @@ class UnmuteClient:
             "type": "input_audio_buffer.append",
             "audio": base64.b64encode(opus_bytes).decode("ascii"),
         }
+        # V2-diag — first outbound Opus frame. If handshake fires but
+        # this never does, the audio pump never delivered a mic frame
+        # OR the encoder is still buffering — neither would surface
+        # without this line.
+        if not self._logged.get("first_outbound"):
+            self._logged["first_outbound"] = True
+            logger.info(
+                "voice-audio: first outbound Opus frame encoded "
+                "(opus_bytes=%d, b64_bytes=%d)",
+                len(opus_bytes), len(payload["audio"]),
+            )
         try:
             await self._ws.send(json.dumps(payload))
         except ConnectionClosed:
@@ -542,6 +592,19 @@ class UnmuteClient:
         """
         event_type = payload.get("type")
 
+        # V2-diag — proof Unmute is actually sending us anything. If
+        # this never fires, the recv loop is parked on ``async for
+        # frame in self._ws`` waiting on a socket Unmute never writes
+        # to. Logs the first event's type so we can see whether
+        # Unmute opened with session.updated, jumped straight to a
+        # transcript, or something unexpected.
+        if not self._logged.get("first_inbound"):
+            self._logged["first_inbound"] = True
+            logger.info(
+                "voice-audio: first inbound Unmute event: type=%s",
+                event_type,
+            )
+
         if event_type == "conversation.item.input_audio_transcription.delta":
             delta = payload.get("delta", "")
             if isinstance(delta, str) and delta:
@@ -558,6 +621,17 @@ class UnmuteClient:
             return
 
         if event_type == "response.audio.delta":
+            # V2-diag — first inbound TTS frame. If the handshake log
+            # fires but THIS never does, Unmute connected but never
+            # produced TTS — the shim → Unmute LLM path is broken,
+            # not V1's audio path.
+            if not self._logged.get("first_audio_delta"):
+                self._logged["first_audio_delta"] = True
+                delta_b64 = payload.get("delta") or ""
+                logger.info(
+                    "voice-audio: first response.audio.delta received "
+                    "(b64_len=%d)", len(delta_b64),
+                )
             # V1 (AGORA-003) — the speaking-edge debounce and the
             # PCM-to-speaker decode are both driven by this event.
             # Keep them in this order so that the GUI's speaking
@@ -708,6 +782,18 @@ class UnmuteClient:
         # in the no-audio-path case.
         from agora.voice_audio.audio_io import BLOCK_FRAMES
         n_blocks = pcm_i16.size // BLOCK_FRAMES
+        # V2-diag — the very first block to reach the sink. If this
+        # appears in the log but the speaker-pull line never does,
+        # blocks reach AudioIO's output queue but PortAudio never
+        # drains them (output device wrong, callback dead, …).
+        if n_blocks > 0 and not self._logged.get("first_decoded_block"):
+            self._logged["first_decoded_block"] = True
+            logger.info(
+                "voice-audio: first decoded PCM block fed to sink "
+                "(samples_in_delta=%d, blocks=%d, remainder=%d)",
+                pcm_i16.size, n_blocks,
+                pcm_i16.size - n_blocks * BLOCK_FRAMES,
+            )
         for i in range(n_blocks):
             block = pcm_i16[i * BLOCK_FRAMES:(i + 1) * BLOCK_FRAMES]
             try:
@@ -717,6 +803,25 @@ class UnmuteClient:
                 # the speaker queue should not kill the recv loop.
                 logger.exception(
                     "voice-audio: on_audio sink raised"
+                )
+        # V2-diag — periodic heartbeat so a long utterance produces
+        # ongoing log signal, not a single first-block line followed
+        # by silence (which would be ambiguous between "still running"
+        # and "stalled").
+        if n_blocks > 0:
+            self._diag_decoded_block_count += n_blocks
+            ratio = self._diag_decoded_block_count // _DIAG_FRAME_LOG_INTERVAL
+            prev_ratio = (
+                (self._diag_decoded_block_count - n_blocks)
+                // _DIAG_FRAME_LOG_INTERVAL
+            )
+            if ratio > prev_ratio:
+                logger.info(
+                    "voice-audio: TTS decode heartbeat: %d blocks "
+                    "fed to sink (~%.1f s of audio)",
+                    self._diag_decoded_block_count,
+                    self._diag_decoded_block_count
+                    * BLOCK_FRAMES / 24_000,
                 )
 
         # Carry the trailing < BLOCK_FRAMES samples. ``.copy()`` so

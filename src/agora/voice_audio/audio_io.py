@@ -133,6 +133,15 @@ class AudioIO:
         default_factory=threading.Lock, init=False, repr=False,
     )
 
+    # V2-diag — proof PortAudio's output callback actually drained
+    # at least one PCM block from the queue. If V1's first-decoded-
+    # block line appears in the log but this one doesn't, blocks
+    # reach AudioIO's output queue but PortAudio never pulls them
+    # (output device wrong, output stream not started, callback dead).
+    # Flips once per AudioIO lifetime; reset to False in :meth:`stop`
+    # so the next session re-logs.
+    _logged_first_pull: bool = field(default=False, init=False, repr=False)
+
     stats: AudioIOStats = field(default_factory=AudioIOStats)
 
     # ------------------------------------------------------------------
@@ -202,6 +211,9 @@ class AudioIO:
             self._input_stream = None
             self._output_stream = None
             self._started = False
+            # V2-diag — re-arm the first-pull log so the next session
+            # gets its own proof-of-pull line.
+            self._logged_first_pull = False
             logger.info("voice-audio: streams stopped")
 
     @property
@@ -294,6 +306,16 @@ class AudioIO:
         # Pull from the output queue; pad with silence if empty.
         try:
             pcm = self._output_queue.get_nowait()
+            # V2-diag — first non-empty pull. Runs on PortAudio's
+            # native thread; simple bool flip + a single logger call
+            # is safe under the GIL.
+            if not self._logged_first_pull:
+                self._logged_first_pull = True
+                logger.info(
+                    "voice-audio: output queue first non-empty pull "
+                    "(block_bytes=%d, queue_depth_after=%d)",
+                    len(pcm), self._output_queue.qsize(),
+                )
             arr = np.frombuffer(pcm, dtype=DTYPE)
             # Length must match `frames`; if mismatched, pad or trim.
             if arr.size >= frames:
