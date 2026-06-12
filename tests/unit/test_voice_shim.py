@@ -293,8 +293,11 @@ class TestVoiceModeForwarding:
         )
 
     def test_runtime_invoked_with_voice_mode_false_when_extra_body_omitted(
-        self,
+        self, monkeypatch,
     ):
+        monkeypatch.delenv(
+            "AGORA_VOICE_SHIM_FORCE_VOICE_MODE", raising=False,
+        )
         app, orch = _build_mock_app(chunks=["ok"])
         with TestClient(app) as client:
             _post_chat(client)
@@ -303,11 +306,54 @@ class TestVoiceModeForwarding:
         assert kwargs.get("voice_mode") is False
 
     def test_runtime_invoked_with_voice_mode_false_when_extra_body_says_false(
-        self,
+        self, monkeypatch,
     ):
+        monkeypatch.delenv(
+            "AGORA_VOICE_SHIM_FORCE_VOICE_MODE", raising=False,
+        )
         app, orch = _build_mock_app(chunks=["ok"])
         with TestClient(app) as client:
             _post_chat(client, extra_body={"voice_mode": False})
+        runtime = await_runtime(orch)
+        _, kwargs = runtime.send_message_streaming.call_args
+        assert kwargs.get("voice_mode") is False
+
+    def test_force_env_flag_lifts_default_when_extra_body_omitted(
+        self, monkeypatch,
+    ):
+        """F2 (2026-06-12): the pinned Unmute commit cannot send
+        extra_body.voice_mode, so the operator forces the voice-mode
+        default via AGORA_VOICE_SHIM_FORCE_VOICE_MODE. Field omitted
+        + flag set -> runtime gets voice_mode=True."""
+        monkeypatch.setenv("AGORA_VOICE_SHIM_FORCE_VOICE_MODE", "1")
+        app, orch = _build_mock_app(chunks=["ok"])
+        with TestClient(app) as client:
+            _post_chat(client)
+        runtime = await_runtime(orch)
+        _, kwargs = runtime.send_message_streaming.call_args
+        assert kwargs.get("voice_mode") is True
+
+    def test_force_env_flag_does_not_override_explicit_false(
+        self, monkeypatch,
+    ):
+        """The flag lifts the DEFAULT; explicit client intent wins.
+        Harness raw-mode runs against a force-enabled shim keep
+        working by sending extra_body.voice_mode=false."""
+        monkeypatch.setenv("AGORA_VOICE_SHIM_FORCE_VOICE_MODE", "1")
+        app, orch = _build_mock_app(chunks=["ok"])
+        with TestClient(app) as client:
+            _post_chat(client, extra_body={"voice_mode": False})
+        runtime = await_runtime(orch)
+        _, kwargs = runtime.send_message_streaming.call_args
+        assert kwargs.get("voice_mode") is False
+
+    def test_force_env_flag_disabled_values_keep_default_false(
+        self, monkeypatch,
+    ):
+        monkeypatch.setenv("AGORA_VOICE_SHIM_FORCE_VOICE_MODE", "0")
+        app, orch = _build_mock_app(chunks=["ok"])
+        with TestClient(app) as client:
+            _post_chat(client)
         runtime = await_runtime(orch)
         _, kwargs = runtime.send_message_streaming.call_args
         assert kwargs.get("voice_mode") is False

@@ -30,6 +30,17 @@ export AGORA_VOICE_SHIM_API_KEY="${AGORA_VOICE_SHIM_API_KEY:-dev-only-not-real-s
 # point voice at a different agent.
 export AGORA_DEFAULT_AGENT_ID="${AGORA_DEFAULT_AGENT_ID:-agora-engineering-manager}"
 
+# Force voice-mode on shim requests that don't specify it (F2,
+# 2026-06-12). The pinned Unmute commit (4f1e394) cannot send
+# extra_body.voice_mode -- its OpenAI client is a plain
+# chat.completions.create -- so without this the live voice stack runs
+# agents in NON-voice mode: no voice instructions, no
+# ack/progress/summary tags, and Unmute reads entire raw replies
+# aloud. Requests that DO set extra_body.voice_mode (harnesses, direct
+# clients) keep their explicit value. Set 0 to disable; retire when
+# upstream Unmute gains extra-field passthrough.
+export AGORA_VOICE_SHIM_FORCE_VOICE_MODE="${AGORA_VOICE_SHIM_FORCE_VOICE_MODE:-1}"
+
 # ── Required-no-default (secrets) ───────────────────────────────────
 
 # Source per-operator overrides AFTER the defaults so they can pin
@@ -71,4 +82,5 @@ voice_stack_env: exports ready
   HUGGING_FACE_HUB_TOKEN    = ${HUGGING_FACE_HUB_TOKEN:0:7}…
   AGORA_VOICE_SHIM_API_KEY  = ${AGORA_VOICE_SHIM_API_KEY:0:8}…
   AGORA_DEFAULT_AGENT_ID    = $AGORA_DEFAULT_AGENT_ID
+  AGORA_VOICE_SHIM_FORCE_VOICE_MODE = $AGORA_VOICE_SHIM_FORCE_VOICE_MODE
 EOF

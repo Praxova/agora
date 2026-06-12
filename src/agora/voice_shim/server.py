@@ -23,6 +23,7 @@ without touching the request path or auth.
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -47,6 +48,41 @@ from agora.voice_shim.translation import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _force_voice_mode() -> bool:
+    """True when the operator forces voice-mode via env.
+
+    ``AGORA_VOICE_SHIM_FORCE_VOICE_MODE`` set to one of 1/true/yes/on
+    (case-insensitive) enables it. Read per-request -- not at import --
+    so tests can monkeypatch it without rebuilding the app.
+    """
+    return os.environ.get(
+        "AGORA_VOICE_SHIM_FORCE_VOICE_MODE", ""
+    ).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _effective_voice_mode(extra_body: dict[str, Any] | None) -> bool:
+    """Resolve the request's effective ``voice_mode``.
+
+    Explicit ``extra_body.voice_mode`` always wins. When the field is
+    absent, ``AGORA_VOICE_SHIM_FORCE_VOICE_MODE`` lifts the default
+    from False to True.
+
+    Why this exists (F2, 2026-06-12): the pinned Unmute commit
+    (``kyutai-labs/unmute @ 4f1e394``) has no extra-field passthrough
+    on its OpenAI client -- ``unmute/llm/llm_utils.py`` issues a plain
+    ``chat.completions.create`` -- so the design's
+    ``extra_body.voice_mode`` signal (redesign doc section 7) can never
+    arrive from the live voice stack. Without this override, Unmute
+    traffic ran agents in non-voice mode: no voice instructions, no
+    ack/progress/summary tags, and Unmute read entire raw replies
+    aloud. Retire the flag if/when upstream Unmute gains extra-field
+    passthrough.
+    """
+    if isinstance(extra_body, dict) and "voice_mode" in extra_body:
+        return parse_voice_mode(extra_body)
+    return _force_voice_mode()
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +312,7 @@ async def _handle_chat_completion(request: Request) -> Any:
 
     agent_id = resolve_agent_id(model, registry)
     prompt = extract_latest_user_message(messages)
-    voice_mode = parse_voice_mode(extra_body)
+    voice_mode = _effective_voice_mode(extra_body)
 
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     logger.info(
