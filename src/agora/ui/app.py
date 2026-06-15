@@ -8,10 +8,24 @@ AgentRuntime, MessageBus, MCPManager).
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from pathlib import Path
 
 import PySide6.QtAsyncio as QtAsyncio
+
+# NOTE: QtWebEngine must be imported and AA_ShareOpenGLContexts must be set
+# BEFORE the QApplication is constructed (see main()). The PM dashboard's
+# QWebEngineView is the only web view in the app; without early init it hard-
+# crashes (segfault) the process the first time the PM tab is opened.
+#
+# On many Linux setups the Chromium sandbox QtWebEngine uses also fails at
+# startup, segfaulting on first web-view creation. Disabling the sandbox is the
+# standard remedy. setdefault() means an explicit operator-set value still wins.
+os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+
+import PySide6.QtWebEngineWidgets  # noqa: F401 — import-for-init, must precede QApplication
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
@@ -36,6 +50,9 @@ def main() -> None:
     )
 
     # -- Qt Application ---------------------------------------------------
+    # QtWebEngine (PM dashboard's QWebEngineView) requires a shared OpenGL
+    # context set before QApplication exists, or it segfaults on first use.
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
     app.setApplicationName("Agora")
     app.setApplicationDisplayName("Agora")
