@@ -711,4 +711,81 @@ can talk to any other agent right now.
 
 ---
 
+## B10 — Voice Duplex Dead After App Restart Until Toggled Off/On
+
+**Observed:** 2026-02-13
+**Area:** Voice subsystem — duplex (full-duplex voice) init on startup
+**Severity:** Bug — Medium (UX, has a manual workaround)
+
+After restarting the application, full-duplex voice did not work on
+startup. The user had to **toggle voice duplex OFF and then back ON**
+to get it functioning. Once toggled, it worked correctly.
+
+This points to an **initialization ordering / state bug** — the duplex
+pipeline (mic capture, TTS playback, or the Unmute/WebSocket bridge)
+comes up in a bad or half-initialized state on a fresh launch. The
+off→on toggle tears down and rebuilds the pipeline, which fixes it.
+
+**Hypotheses to investigate:**
+- The duplex session is started before its dependency (TTS service,
+  audio device, or WebSocket to the voice backend) is actually ready,
+  so the initial connect silently fails.
+- Saved "voice on" state is restored from config and the startup path
+  that auto-enables it differs from the manual toggle path (toggle
+  path does extra setup the startup path skips).
+- Audio device/stream isn't acquired until the toggle handler runs.
+
+**Likely fix direction:** Make the startup auto-enable path call the
+*same* code as the manual toggle (single shared enable/disable routine),
+and/or defer enabling duplex until the voice backend signals ready.
+
+**To reproduce:** Restart the app with voice duplex configured on.
+Observe duplex is non-functional. Toggle it off, then on — now works.
+
+**Note:** Observed mid voice-uplift work, so this may already be in
+flux. Confirm against the current voice pipeline state before fixing.
+
+---
+
 *Add new items above this line.*
+
+---
+
+## P0 (architecture invariant) — Unmetered Anthropic API Exits Bypass the Budget Gate
+
+**Observed:** 2026-06-20 (confirmed; second instance of the same class)
+**Area:** provider / runtime / budget enforcement — cross-cutting
+**Severity:** High (safety-of-autonomy), low immediate $
+
+**The invariant that must hold:** *every* call that spends money against the
+Anthropic API routes through the single metered chokepoint
+(`UsageTracker.log_usage()` → feeds `Dispatcher.daily_cost_for_agent` → the daily
+budget ceiling). Money must not be able to leave the building through a path the
+budget gate cannot see. This is load-bearing for daemon autonomy: the budget
+ceiling is the safety mechanism, and an unmetered exit silently weakens it.
+
+**Two confirmed leaks of this class so far:**
+1. **GUI provider health checks** (this finding). `AnthropicProvider.health_check()`
+   called `client.messages.create()` on an *ephemeral* provider, no `UsageTracker`
+   in scope. ~1,800 calls/hour, ~$9.50/mo, $0 in `usage_log`. Being fixed via
+   Option B (last-real-message status; delete the timer + ephemeral probe) — see
+   `docs/sessions/healthcheck_fix_brief.md`.
+2. **Voice spend** (bus message `4ecbb595`). Shim → runtime directly; the
+   dispatcher's `daily_cost_for_agent` gate never sees voice turns.
+
+**Why this is a backlog *class*, not two one-offs:** two accidental discoveries of
+the same hole strongly imply more exist. The fix is not whack-a-mole — it's a
+deliberate audit: enumerate every code path that issues an Anthropic request
+(`grep` the SDK call surface: `messages.create`, `client.messages`,
+`AsyncAnthropic`, any direct `httpx` to `api.anthropic.com`) and prove each either
+(a) routes through `log_usage()`, or (b) is intentionally free (e.g. `/v1/models`,
+`count_tokens`) and documented as such. Anything else is a leak.
+
+**Rust-conducive framing:** this is exactly the kind of contract that must be true
+and documented in Python *before* the core rewrite — the Rust port should inherit
+"one metered chokepoint for paid calls" as an invariant, not rediscover the leaks.
+Clean the contract now; port the clean contract later.
+
+**Owner:** cross-cutting economics track (held in the Desktop architecture thread,
+alongside prompt-caching design — both live in the provider/runtime layer).
+**Effort:** 1 audit session + however many small fixes it surfaces.
