@@ -685,9 +685,16 @@ class MainWindow(QMainWindow):
                 finally:
                     loop.close()
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            # Explicit construct + shutdown(wait=False) instead of ``with``
+            # so a per-agent health-check that's still in flight at process
+            # exit isn't held open by a blocking shutdown(wait=True). The
+            # ``as_completed`` loop with its 30 s timeout still drains the
+            # happy path; wait=False only matters when a future is stuck
+            # beyond the timeout.
+            inner_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+            try:
                 futures = {
-                    pool.submit(_check_one, aid, cfg): aid
+                    inner_pool.submit(_check_one, aid, cfg): aid
                     for aid, cfg in agents_snapshot.items()
                 }
                 for fut in concurrent.futures.as_completed(futures, timeout=30):
@@ -696,6 +703,8 @@ class MainWindow(QMainWindow):
                         results[aid] = ok
                     except Exception:
                         results[futures[fut]] = False
+            finally:
+                inner_pool.shutdown(wait=False)
 
             return results
 
@@ -711,11 +720,17 @@ class MainWindow(QMainWindow):
             except Exception:
                 logger.debug("Provider health-check round failed", exc_info=True)
 
-        # Fire-and-forget on a single background thread
+        # Fire-and-forget on a single background thread. Explicit
+        # ``shutdown(wait=False)`` immediately after submit so the pool
+        # tears down once the future completes — previously the comment
+        # claimed it would "GC after the future completes" but in
+        # practice the pool kept its worker thread alive until the
+        # process exited, and on a Qt teardown that thread could still
+        # be mid-call to the Anthropic API.
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         future = pool.submit(_check_all)
         future.add_done_callback(_on_done)
-        # The pool is intentionally not joined — it will GC after the future completes.
+        pool.shutdown(wait=False)
 
     def _update_provider_status_bar(self) -> None:
         """Update the provider health summary in the status bar (main thread)."""
@@ -1743,6 +1758,14 @@ class MainWindow(QMainWindow):
                 self._hybrid_panel.stop()
             if hasattr(self, "_unread_timer"):
                 self._unread_timer.stop()
+            # Provider health-check timer was missing from this teardown
+            # sequence, so on shutdown the next tick could still fire and
+            # spawn ThreadPoolExecutors that outlived the main loop. The
+            # timer is created in ``_initialize`` and may not exist yet
+            # if init failed early — guard with hasattr to match the
+            # surrounding pattern.
+            if hasattr(self, "_health_timer"):
+                self._health_timer.stop()
 
             # Release all chat widget runtimes
             for chat in self._chat_widgets.values():

@@ -399,6 +399,16 @@ class ChatWidget(QWidget):
         self._db_poll_timer: QTimer | None = None
         self._db_refresh_inflight: bool = False
 
+        # ``release()`` sets this so the QTimer.singleShot 500 ms
+        # provider-health probe (queued in ``_init_ui`` and
+        # uncancellable as a single-shot) bails on tick if the widget
+        # has been torn down. Without this guard, closing the GUI in
+        # the first 500 ms after a widget appears could fire the
+        # probe AFTER ``release()`` has run, spawning a
+        # ThreadPoolExecutor + ephemeral provider that outlived the
+        # main loop.
+        self._released: bool = False
+
         # Phase 7.6b-2: shared subprocess lifecycle manager for the
         # audio service. MainWindow passes one instance to every chat
         # widget so concurrent OPEN_MIC activations share the same
@@ -859,6 +869,13 @@ class ChatWidget(QWidget):
         therefore run in a separate thread with a fresh SelectorEventLoop,
         keeping the main Qt event loop completely uninvolved.
         """
+        # Guard: the call site is a ``QTimer.singleShot(500, ...)``
+        # queued in ``_init_ui``; if the widget was released within
+        # the first 500 ms the singleshot still fires. Bail before
+        # spawning a thread + ephemeral provider that would outlive
+        # the GUI's event loop.
+        if self._released:
+            return
 
         config_snapshot = self._config  # immutable Pydantic model — safe
 
@@ -891,6 +908,11 @@ class ChatWidget(QWidget):
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         future = pool.submit(_do_check)
         future.add_done_callback(_on_done)
+        # Explicit shutdown(wait=False) so the worker thread tears
+        # down once the future completes — paired with main_window's
+        # equivalent fix; pools were previously leaking via GC and
+        # could outlive the Qt event loop on a fast close.
+        pool.shutdown(wait=False)
 
     def _apply_health_status(self, healthy: bool) -> None:
         """Update the status dot and warning banner (runs on main thread)."""
@@ -1901,6 +1923,11 @@ class ChatWidget(QWidget):
 
     async def release(self) -> None:
         """Release the runtime, MCP servers, and voice resources."""
+        # Set first so any in-flight QTimer.singleShot callback (the
+        # 500 ms initial provider-health probe) bails on tick instead
+        # of spawning threads against an already-torn-down widget.
+        self._released = True
+
         # Stop any active playback/recording
         if self._player:
             self._player.stop()
