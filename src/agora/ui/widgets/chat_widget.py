@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import concurrent.futures
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -399,15 +398,6 @@ class ChatWidget(QWidget):
         self._db_poll_timer: QTimer | None = None
         self._db_refresh_inflight: bool = False
 
-        # ``release()`` sets this so the QTimer.singleShot 500 ms
-        # provider-health probe (queued in ``_init_ui`` and
-        # uncancellable as a single-shot) bails on tick if the widget
-        # has been torn down. Without this guard, closing the GUI in
-        # the first 500 ms after a widget appears could fire the
-        # probe AFTER ``release()`` has run, spawning a
-        # ThreadPoolExecutor + ephemeral provider that outlived the
-        # main loop.
-        self._released: bool = False
 
         # Phase 7.6b-2: shared subprocess lifecycle manager for the
         # audio service. MainWindow passes one instance to every chat
@@ -471,8 +461,19 @@ class ChatWidget(QWidget):
 
         self._status_dot = QLabel("●")
         self._status_dot.setFont(QFont("Sans", 10))
-        self._status_dot.setStyleSheet("color: #fbbf24;")   # yellow = checking
-        self._status_dot.setToolTip("Provider: checking…")
+        # Starts yellow / "unknown" — the dot now flips green or red
+        # based on REAL message traffic (success or exception inside
+        # ``_send_message``) instead of an ephemeral-provider polling
+        # probe. Until the first real send completes we don't know
+        # the provider's state. Tradeoff documented in
+        # ``docs/sessions/healthcheck_fix_brief.md``: between real
+        # messages the dot reflects last-known state, which for a
+        # single-operator tool is the correct signal — DO NOT
+        # "fix" this back into a polling timer.
+        self._status_dot.setStyleSheet("color: #fbbf24;")   # yellow
+        self._status_dot.setToolTip(
+            "Provider: unknown (status set on first real message)"
+        )
         header_layout.addWidget(self._status_dot)
 
         # Warning banner (hidden by default)
@@ -485,8 +486,8 @@ class ChatWidget(QWidget):
         )
         self._provider_warning.setVisible(False)
 
-        # Fire background health check
-        QTimer.singleShot(500, self._check_provider_health)
+        # (No initial health probe. The yellow dot stays "unknown"
+        # until the first real send via ``_send_message`` lands.)
 
         # Message count indicator
         self._msg_count_label = QLabel("")
@@ -861,71 +862,48 @@ class ChatWidget(QWidget):
             return "API"
         return ptype.capitalize()
 
-    def _check_provider_health(self) -> None:
-        """Run a provider health-check in a background thread.
-
-        CRITICAL: PySide6 installs a custom asyncio event-loop policy that
-        breaks subprocess creation (e.g. MCP servers).  Health checks are
-        therefore run in a separate thread with a fresh SelectorEventLoop,
-        keeping the main Qt event loop completely uninvolved.
-        """
-        # Guard: the call site is a ``QTimer.singleShot(500, ...)``
-        # queued in ``_init_ui``; if the widget was released within
-        # the first 500 ms the singleshot still fires. Bail before
-        # spawning a thread + ephemeral provider that would outlive
-        # the GUI's event loop.
-        if self._released:
-            return
-
-        config_snapshot = self._config  # immutable Pydantic model — safe
-
-        def _do_check() -> bool:
-            loop = asyncio.new_event_loop()
-            try:
-                from agora.providers.factory import create_provider
-                pcfg = config_snapshot.get_provider_config()
-                provider = create_provider(pcfg)
-                loop.run_until_complete(provider.connect())
-                ok = loop.run_until_complete(provider.health_check())
-                loop.run_until_complete(provider.disconnect())
-                return ok
-            except Exception as exc:
-                logger.debug(
-                    "Health-check failed for %s: %s", self._agent_id, exc
-                )
-                return False
-            finally:
-                loop.close()
-
-        def _on_done(fut: concurrent.futures.Future) -> None:
-            try:
-                healthy = fut.result()
-            except Exception:
-                healthy = False
-            # Bounce UI update to main thread
-            QTimer.singleShot(0, lambda: self._apply_health_status(healthy))
-
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        future = pool.submit(_do_check)
-        future.add_done_callback(_on_done)
-        # Explicit shutdown(wait=False) so the worker thread tears
-        # down once the future completes — paired with main_window's
-        # equivalent fix; pools were previously leaking via GC and
-        # could outlive the Qt event loop on a fast close.
-        pool.shutdown(wait=False)
-
     def _apply_health_status(self, healthy: bool) -> None:
-        """Update the status dot and warning banner (runs on main thread)."""
+        """Update the status dot, warning banner, and the main-window
+        provider-health summary (runs on the main Qt thread — no
+        bouncing needed; every caller is already on it).
+
+        Driven by real message traffic via ``_send_message``: green on
+        a clean stream completion, red on any exception during send.
+        See ``docs/sessions/healthcheck_fix_brief.md`` for why the
+        polling/ephemeral-probe path was deleted. Between real
+        messages the dot reflects the LAST OBSERVED state — that's
+        intentional for a single-operator tool. DO NOT add a timer
+        back here.
+        """
         if healthy:
             self._status_dot.setStyleSheet("color: #10b981;")  # green
-            self._status_dot.setToolTip("Provider: online")
+            self._status_dot.setToolTip("Provider: online (last message ok)")
             self._provider_warning.setVisible(False)
-            logger.info("Provider healthy for %s", self._agent_id)
+            logger.debug("Provider healthy for %s", self._agent_id)
         else:
             self._status_dot.setStyleSheet("color: #ef4444;")  # red
-            self._status_dot.setToolTip("Provider: unreachable")
+            self._status_dot.setToolTip(
+                "Provider: unreachable (last message failed)"
+            )
             self._provider_warning.setVisible(True)
             logger.warning("Provider unreachable for %s", self._agent_id)
+
+        # Propagate to the MainWindow's status-bar summary so the
+        # operator sees the consolidated "N online / M unreachable"
+        # roll-up. The orchestrator-owning window is the parent that
+        # holds ``_provider_health`` + ``_update_provider_status_bar``;
+        # surface this through a thin public hook
+        # (:meth:`MainWindow.update_provider_health`) rather than
+        # poking the dict directly.
+        main_window = self.window()
+        update = getattr(main_window, "update_provider_health", None)
+        if callable(update):
+            try:
+                update(self._agent_id, healthy)
+            except Exception:
+                logger.exception(
+                    "Failed to propagate provider-health to main window"
+                )
 
     # -----------------------------------------------------------------
     # History actions
@@ -1385,6 +1363,11 @@ class ChatWidget(QWidget):
             # Audio routing (Kokoro / Unmute) returns in Phase 7.4 /
             # 7.6 via the sink seam, not via this post-hoc parse.
 
+            # Health signal — the provider just answered a real
+            # message cleanly. Replaces the deleted ephemeral
+            # polling probe; see ``_apply_health_status`` docstring.
+            self._apply_health_status(True)
+
         except Exception as e:
             self._remove_thinking_indicator()
             logger.exception("Error streaming response for %s", self._agent_id)
@@ -1392,6 +1375,10 @@ class ChatWidget(QWidget):
                 "assistant",
                 f"⚠ Error: {e}",
             )
+            # Health signal — the real send raised. Flip red so the
+            # operator sees the provider-unreachable banner instead
+            # of staring at a stale-green dot.
+            self._apply_health_status(False)
         finally:
             self._is_streaming = False
             self._send_btn.setEnabled(True)
@@ -1923,11 +1910,6 @@ class ChatWidget(QWidget):
 
     async def release(self) -> None:
         """Release the runtime, MCP servers, and voice resources."""
-        # Set first so any in-flight QTimer.singleShot callback (the
-        # 500 ms initial provider-health probe) bails on tick instead
-        # of spawning threads against an already-torn-down widget.
-        self._released = True
-
         # Stop any active playback/recording
         if self._player:
             self._player.stop()

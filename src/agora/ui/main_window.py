@@ -8,7 +8,6 @@ Orchestrator/Registry backend.
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import logging
 from pathlib import Path
 
@@ -112,7 +111,18 @@ class MainWindow(QMainWindow):
         self._hybrid_panel: HybridPanel | None = None
         self._config_manager: ConfigManager | None = None
 
-        # Provider health state (V2)
+        # Provider health state. NOTE: as of the health-check-fix
+        # commit (Option B), this dict is no longer fed by a polling
+        # timer — entries are written by the ChatWidget on every real
+        # message via :meth:`update_provider_health`, and the dict
+        # drives the status-bar summary. Between real messages the
+        # summary shows the last-known state; for a single-operator
+        # tool that's correct, not stale. See
+        # ``docs/sessions/healthcheck_fix_brief.md`` for the rationale
+        # (the old polling path was firing billable
+        # ``client.messages.create`` calls on an ephemeral provider
+        # the runtime never used — both a budget-gate bypass and the
+        # wrong object to be probing).
         self._provider_health: dict[str, bool | None] = {}  # agent_id → healthy?
 
         # Wire the orchestrator callback for approval notifications
@@ -513,12 +523,16 @@ class MainWindow(QMainWindow):
                 f"Ready — {len(self._agents)} agent(s) loaded", 5000
             )
 
-            # Start periodic provider health checks (V2)
-            self._health_timer = QTimer()
-            self._health_timer.timeout.connect(self._run_provider_health_checks)
-            self._health_timer.start(60_000)  # Every 60 seconds
-            # Initial check after a short delay
-            QTimer.singleShot(3000, self._run_provider_health_checks)
+            # Provider health is now driven by real message traffic —
+            # no polling timer here. Each ChatWidget calls
+            # ``self.update_provider_health(agent_id, ok)`` from its
+            # own message-completion path; the status-bar summary
+            # refreshes from there. Removed the 60 s QTimer + the
+            # 3 s singleShot warm-up because both fired billable
+            # Anthropic ``client.messages.create`` calls on an
+            # ephemeral provider (the runtime's own provider was
+            # never checked), bypassing ``UsageTracker`` and the
+            # budget gate. See ``docs/sessions/healthcheck_fix_brief.md``.
 
             # Phase 6 Prompt 4 — notification count bubble.
             self._setup_notifications_indicator()
@@ -645,92 +659,26 @@ class MainWindow(QMainWindow):
             return "[API]"
         return f"[{ptype}]"
 
-    def _run_provider_health_checks(self) -> None:
-        """Kick off provider health checks in a background thread.
+    def update_provider_health(self, agent_id: str, healthy: bool) -> None:
+        """Record a provider-health observation from a real message.
 
-        CRITICAL: PySide6 installs a custom asyncio event-loop policy that
-        breaks subprocess creation.  We therefore run each health-check in
-        a background thread with its own ``SelectorEventLoop``, keeping the
-        main Qt event loop completely out of the picture.
+        Called by :class:`ChatWidget` after every send: ``True`` when
+        the runtime completed a stream cleanly, ``False`` on an
+        exception. Triggers a status-bar refresh on the main thread.
+
+        This replaced the GUI's 60 s ``_health_timer`` polling path,
+        which spawned an *ephemeral* provider for every probe (not the
+        runtime's own provider), called billable
+        ``client.messages.create`` on it, and bypassed
+        :class:`UsageTracker` entirely — both a budget-gate bypass
+        (see BACKLOG.md P0 invariant) and a check of the wrong object.
+        The proof a provider is up is that it just answered a real
+        message; between real messages the dot/summary correctly
+        shows last-known state. See
+        ``docs/sessions/healthcheck_fix_brief.md``.
         """
-
-        agents_snapshot = dict(self._agents)  # safe copy for the thread
-        if not agents_snapshot:
-            return
-
-        def _check_all() -> dict[str, bool]:
-            """Run inside a background thread — never touches Qt."""
-            results: dict[str, bool] = {}
-
-            def _check_one(agent_id: str, cfg: AgentConfig) -> tuple[str, bool]:
-                # CRITICAL: PySide6/QtAsyncio installs a custom global event-loop
-                # policy that tries to interact with Qt even in background threads.
-                # We must override it with the standard SelectorEventLoop policy
-                # before creating any new event loop here, otherwise Qt emits
-                # "QApplication::exec: Must be called from the main thread" warnings
-                # and the loop may behave incorrectly.
-                asyncio.set_event_loop_policy(asyncio.DefaultEventLoopPolicy())
-                loop = asyncio.new_event_loop()
-                try:
-                    from agora.providers.factory import create_provider
-                    pcfg = cfg.get_provider_config()
-                    provider = create_provider(pcfg)
-                    loop.run_until_complete(provider.connect())
-                    ok = loop.run_until_complete(provider.health_check())
-                    loop.run_until_complete(provider.disconnect())
-                    return agent_id, ok
-                except Exception as exc:
-                    logger.debug("Health-check %s failed: %s", agent_id, exc)
-                    return agent_id, False
-                finally:
-                    loop.close()
-
-            # Explicit construct + shutdown(wait=False) instead of ``with``
-            # so a per-agent health-check that's still in flight at process
-            # exit isn't held open by a blocking shutdown(wait=True). The
-            # ``as_completed`` loop with its 30 s timeout still drains the
-            # happy path; wait=False only matters when a future is stuck
-            # beyond the timeout.
-            inner_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
-            try:
-                futures = {
-                    inner_pool.submit(_check_one, aid, cfg): aid
-                    for aid, cfg in agents_snapshot.items()
-                }
-                for fut in concurrent.futures.as_completed(futures, timeout=30):
-                    try:
-                        aid, ok = fut.result()
-                        results[aid] = ok
-                    except Exception:
-                        results[futures[fut]] = False
-            finally:
-                inner_pool.shutdown(wait=False)
-
-            return results
-
-        def _on_done(fut: concurrent.futures.Future) -> None:
-            """Callback — runs on the background thread, so we use
-            QTimer.singleShot(0, ...) to bounce the UI update onto the
-            main thread safely.
-            """
-            try:
-                result = fut.result()
-                self._provider_health.update(result)
-                QTimer.singleShot(0, self._update_provider_status_bar)
-            except Exception:
-                logger.debug("Provider health-check round failed", exc_info=True)
-
-        # Fire-and-forget on a single background thread. Explicit
-        # ``shutdown(wait=False)`` immediately after submit so the pool
-        # tears down once the future completes — previously the comment
-        # claimed it would "GC after the future completes" but in
-        # practice the pool kept its worker thread alive until the
-        # process exited, and on a Qt teardown that thread could still
-        # be mid-call to the Anthropic API.
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        future = pool.submit(_check_all)
-        future.add_done_callback(_on_done)
-        pool.shutdown(wait=False)
+        self._provider_health[agent_id] = healthy
+        self._update_provider_status_bar()
 
     def _update_provider_status_bar(self) -> None:
         """Update the provider health summary in the status bar (main thread)."""
@@ -1758,14 +1706,9 @@ class MainWindow(QMainWindow):
                 self._hybrid_panel.stop()
             if hasattr(self, "_unread_timer"):
                 self._unread_timer.stop()
-            # Provider health-check timer was missing from this teardown
-            # sequence, so on shutdown the next tick could still fire and
-            # spawn ThreadPoolExecutors that outlived the main loop. The
-            # timer is created in ``_initialize`` and may not exist yet
-            # if init failed early — guard with hasattr to match the
-            # surrounding pattern.
-            if hasattr(self, "_health_timer"):
-                self._health_timer.stop()
+            # (Provider _health_timer was removed when polling was
+            # replaced by real-traffic-driven status — see
+            # ``update_provider_health``. Nothing to stop here.)
 
             # Release all chat widget runtimes
             for chat in self._chat_widgets.values():
