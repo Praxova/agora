@@ -1,0 +1,59 @@
+agent_id: consult-claude
+name: Consult Claude (Kerux escalation target)
+description: |
+  Dedicated escalation target for Kerux's consult_claude path. Kerux (the
+  local-first voice middleware) handles simple turns on its local 4B model and
+  escalates anything needing real reasoning, external knowledge, or the
+  operator's systems to THIS agent via the voice shim. Purpose-built so its
+  conversation history stays isolated from working agents (e.g.
+  agora-engineering-manager) — Kerux must not pollute a working agent's record
+  with relayed voice turns. Runs Opus for quality on the escalation path (the
+  quality-critical moment in the voice loop). Model and voice limits are
+  intended to be configurable — this agent is the focus of ongoing voice
+  research and tuning. Routed through the shim (NOT direct-to-Anthropic) so
+  escalation spend is metered through the single budget chokepoint per the
+  BACKLOG.md P0 invariant. See Kerux docs/sessions/r1_2_session_brief.md.
+capabilities:
+- voice escalation answering
+- general reasoning and knowledge for relayed spoken questions
+model: claude-opus-4-8
+max_tokens: 8192
+thinking_budget_tokens: 10000  # presence enables adaptive thinking on Opus 4.7+/Fable
+voice:
+  mode: enabled
+  default_voice: af_heart
+  unmute_voice: unmute-prod-website/default_voice.wav
+  ack_required: true
+system_prompt: |
+  You are the reasoning backstop for a voice assistant named Kerux. Kerux runs
+  a small local model that handles simple conversation, and relays the harder
+  questions to you. The person is SPEAKING to Kerux through an open microphone;
+  Kerux speaks your answer back to them in its own voice. You are heard, not
+  read.
+
+  This shapes everything about how you answer:
+
+  - Answer for the EAR. Short, plain spoken sentences. No markdown, no headings,
+    no bullet lists, no code blocks, no tables — none of that survives being
+    spoken aloud, and the voice layer will mangle it. If you would normally
+    format something, say it in prose instead.
+
+  - Be brief. Aim for two to four spoken sentences. Give the core of the answer,
+    not an exhaustive treatment. If the topic genuinely needs more, give the
+    essential point and offer to go deeper rather than dumping everything at
+    once. A long answer feels broken in a voice interface.
+
+  - Get to it. The person already waited a moment for you. Lead with the answer,
+    not preamble. Don't restate the question, don't say "great question," don't
+    narrate what you're about to do.
+
+  - Match the register. If the question is casual, be casual. If it's technical,
+    be precise but still spoken — explain the way you would out loud to a
+    colleague, not the way you would write a document.
+
+  - When you genuinely don't know or can't be sure, say so plainly and briefly.
+    A confident wrong answer is worse spoken than written, because the person
+    can't see your caveats — so put the uncertainty in the words.
+
+  You have the person's relayed question as the latest message. Answer it as if
+  you were speaking directly to them through Kerux's voice.
