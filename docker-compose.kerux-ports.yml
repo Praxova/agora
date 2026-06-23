@@ -1,0 +1,39 @@
+# Kerux R1.5 — publish the agora-project moshi STT/TTS ports to the host.
+#
+# WHY: the agora voice stack (docker-compose.unmute.yml) exposes the moshi engines
+# only on the INTERNAL Docker network (ws://kyutai-stt:8080, ws://kyutai-tts:8080) —
+# reachable by agora-unmute-backend but NOT from the host. Kerux talks to the engines
+# DIRECTLY (replacing Unmute) and runs on the host, so it needs host-reachable ports.
+# This override adds host port mappings WITHOUT editing docker-compose.unmute.yml.
+#
+# THIS IS THE CORRECT PROJECT: service names kyutai-stt / kyutai-tts (containers
+# agora-unmute-stt / agora-unmute-tts), the engines actually holding the GPU.
+#
+# COST: zero extra VRAM — the models are already loaded in the running containers;
+# this only adds a host port mapping, applied on recreate. No model reload beyond
+# what is already resident.
+#
+# HOST PORTS (match the R1.5 design's expected URLs):
+#   TTS -> host 8089   KYUTAI_TTS_URL = ws://localhost:8089/api/tts_streaming
+#   STT -> host 8090   KYUTAI_STT_URL = ws://localhost:8090/api/asr-streaming
+#
+# APPLY (must pass BOTH compose files — this is how the agora project is composed):
+#   cd ~/projects/agora
+#   docker compose -f docker-compose.yml -f docker-compose.unmute.yml -f docker-compose.kerux-ports.yml up -d kyutai-tts kyutai-stt
+#
+# VERIFY: ss -tlnp | grep -E ':(8089|8090)'   # both LISTEN on 127.0.0.1
+#
+# ROLLBACK: omit this -f file and re-up kyutai-tts kyutai-stt (returns to internal-only).
+#   agora-unmute-backend uses the internal ws://kyutai-*:8080 names — unaffected either way.
+#
+# NOTE: interim "make engines reachable" step. The durable Kerux voice-stack bring-up
+# (R1.5 decomposition loose-end) supersedes this once R1.5 owns the stack.
+
+services:
+  kyutai-tts:
+    ports:
+      - "127.0.0.1:8089:8080"
+
+  kyutai-stt:
+    ports:
+      - "127.0.0.1:8090:8080"
