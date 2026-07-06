@@ -84,6 +84,12 @@ def _build_mock_app(
     # the async generator. The endpoint calls it once and iterates
     # the return value with `async for`.
     runtime.send_message_streaming = MagicMock(return_value=_gen())
+    # R2 Track B — U-A: the escalation path now awaits
+    # ``runtime.load_history`` before ``send_message_streaming``. A
+    # bare MagicMock's auto-generated attribute returns a MagicMock,
+    # which is not awaitable — install an AsyncMock so every existing
+    # test keeps passing while the new reload wiring is in place.
+    runtime.load_history = AsyncMock(return_value=[])
 
     orchestrator = MagicMock()
     orchestrator.get_runtime = AsyncMock(return_value=runtime)
@@ -599,6 +605,10 @@ def _voice_event_stream(events: list[VoiceStreamEvent]):
 
     runtime = MagicMock()
     runtime.send_message_streaming = MagicMock(return_value=_gen())
+    # R2 Track B — U-A: same reason as ``_build_mock_app`` — the
+    # escalation path awaits ``runtime.load_history`` before invoking
+    # ``send_message_streaming``.
+    runtime.load_history = AsyncMock(return_value=[])
 
     orchestrator = MagicMock()
     orchestrator.get_runtime = AsyncMock(return_value=runtime)
@@ -915,3 +925,330 @@ class TestCancellation:
         joined = "".join(produced)
         assert "[DONE]" in joined
         assert '"finish_reason": "stop"' in joined
+
+
+# ---------------------------------------------------------------------------
+# R2 Track B — U-A: POST /history/append
+# ---------------------------------------------------------------------------
+
+
+def _build_history_append_app(
+    *, agent_ids: list[str] | None = None,
+) -> tuple[Any, MagicMock]:
+    """Test app with a mock DB that records execute calls.
+
+    Returns (app, db_mock). db_mock.execute is an AsyncMock; assert on
+    its call_args to verify the INSERT was fired with the right shape.
+    """
+    agent_ids = agent_ids or ["test-agent"]
+    app = create_test_app()
+
+    registry = MagicMock()
+    registry.get = MagicMock(
+        side_effect=lambda mid: _agent(mid) if mid in agent_ids else None,
+    )
+    registry.list_agents = MagicMock(
+        return_value=[_agent(aid) for aid in agent_ids],
+    )
+
+    db = MagicMock()
+    db.execute = AsyncMock(return_value="INSERT 0 1")
+
+    orchestrator = MagicMock()
+    orchestrator.get_runtime = AsyncMock(return_value=MagicMock())
+
+    app.state.registry = registry
+    app.state.orchestrator = orchestrator
+    app.state.db = db
+    return app, db
+
+
+class TestHistoryAppend:
+    """The write surface U-B targets. Direct INSERT — must NOT invoke
+    ``get_runtime``, which would boot MCP subprocesses."""
+
+    def test_happy_path_inserts_row_with_default_metadata(self):
+        app, db = _build_history_append_app()
+        with TestClient(app) as client:
+            r = client.post(
+                "/history/append",
+                json={
+                    "agent": "test-agent",
+                    "role": "user",
+                    "content": "hello from kerux",
+                },
+            )
+        assert r.status_code == 202
+        body = r.json()
+        assert body["status"] == "accepted"
+        assert body["agent"] == "test-agent"
+        assert body["role"] == "user"
+
+        # Verify the SQL shape.
+        db.execute.assert_awaited_once()
+        args = db.execute.await_args.args
+        assert "INSERT INTO conversations" in args[0]
+        # args[1..5] = agent_id, role, content, metadata_json, timestamp
+        assert args[1] == "test-agent"
+        assert args[2] == "user"
+        assert args[3] == "hello from kerux"
+        assert json.loads(args[4]) == {
+            "channel": "voice", "generator": "local",
+        }
+
+    def test_happy_path_uses_supplied_metadata_verbatim(self):
+        """Custom metadata replaces the default — used as-given."""
+        app, db = _build_history_append_app()
+        with TestClient(app) as client:
+            r = client.post(
+                "/history/append",
+                json={
+                    "agent": "test-agent",
+                    "role": "assistant",
+                    "content": "sure thing",
+                    "metadata": {
+                        "channel": "typed", "generator": "local",
+                        "note": "operator-authored",
+                    },
+                },
+            )
+        assert r.status_code == 202
+        args = db.execute.await_args.args
+        assert json.loads(args[4]) == {
+            "channel": "typed", "generator": "local",
+            "note": "operator-authored",
+        }
+
+    def test_unknown_agent_returns_404(self):
+        app, db = _build_history_append_app(agent_ids=["known"])
+        with TestClient(app) as client:
+            r = client.post(
+                "/history/append",
+                json={
+                    "agent": "unknown",
+                    "role": "user",
+                    "content": "hi",
+                },
+            )
+        assert r.status_code == 404
+        body = r.json()
+        assert "error" in body
+        assert body["error"]["code"] == "agent_not_found"
+        db.execute.assert_not_awaited()
+
+    def test_bad_role_returns_400(self):
+        app, db = _build_history_append_app()
+        with TestClient(app) as client:
+            r = client.post(
+                "/history/append",
+                json={
+                    "agent": "test-agent",
+                    "role": "system",   # not user/assistant
+                    "content": "yo",
+                },
+            )
+        assert r.status_code == 400
+        assert r.json()["error"]["code"] == "invalid_role"
+        db.execute.assert_not_awaited()
+
+    def test_empty_content_returns_400(self):
+        app, db = _build_history_append_app()
+        with TestClient(app) as client:
+            r = client.post(
+                "/history/append",
+                json={
+                    "agent": "test-agent",
+                    "role": "user",
+                    "content": "   ",   # whitespace-only
+                },
+            )
+        assert r.status_code == 400
+        assert r.json()["error"]["code"] == "invalid_content"
+        db.execute.assert_not_awaited()
+
+    def test_missing_agent_returns_400(self):
+        app, db = _build_history_append_app()
+        with TestClient(app) as client:
+            r = client.post(
+                "/history/append",
+                json={"role": "user", "content": "hi"},
+            )
+        assert r.status_code == 400
+        assert r.json()["error"]["code"] == "missing_agent"
+
+    def test_metadata_wrong_type_returns_400(self):
+        """metadata must be an object when present."""
+        app, db = _build_history_append_app()
+        with TestClient(app) as client:
+            r = client.post(
+                "/history/append",
+                json={
+                    "agent": "test-agent",
+                    "role": "user",
+                    "content": "hi",
+                    "metadata": "not an object",
+                },
+            )
+        assert r.status_code == 400
+        assert r.json()["error"]["code"] == "invalid_metadata"
+        db.execute.assert_not_awaited()
+
+    def test_route_does_not_call_get_runtime(self):
+        """Load-bearing: materialising a runtime just to insert one
+        row would boot the agent's MCP subprocesses. Direct INSERT
+        only. This test locks that contract in."""
+        app, db = _build_history_append_app()
+        with TestClient(app) as client:
+            r = client.post(
+                "/history/append",
+                json={
+                    "agent": "test-agent",
+                    "role": "user",
+                    "content": "hi",
+                },
+            )
+        assert r.status_code == 202
+        app.state.orchestrator.get_runtime.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# R2 Track B — U-A: escalation reloads history before send_message_streaming
+# ---------------------------------------------------------------------------
+
+
+class TestEscalationReloadsHistory:
+    """The reload is the other half of the append/reload cycle. Without
+    it, Kerux's local turns land in Postgres and never reach the
+    runtime's in-memory history — the escalation would see only turns
+    since the shim booted."""
+
+    def test_load_history_is_called_before_send_message_streaming(self):
+        """Spy on both methods and assert the ordering."""
+        app, orchestrator = _build_mock_app(chunks=["ok"])
+
+        runtime = orchestrator.get_runtime.return_value
+        # Track the order of calls across both methods.
+        call_order: list[str] = []
+        runtime.load_history = AsyncMock(
+            side_effect=lambda: call_order.append("load_history"),
+        )
+
+        original_stream = runtime.send_message_streaming
+
+        def _spy(*args: Any, **kwargs: Any):
+            call_order.append("send_message_streaming")
+            return original_stream(*args, **kwargs)
+
+        runtime.send_message_streaming = MagicMock(side_effect=_spy)
+
+        with TestClient(app) as client:
+            r = _post_chat(client)
+        assert r.status_code == 200
+        assert call_order[:2] == [
+            "load_history", "send_message_streaming",
+        ], (
+            f"expected load_history to run before "
+            f"send_message_streaming; got {call_order}"
+        )
+
+    def test_runtime_without_load_history_still_works(self):
+        """The ``hasattr`` guard exists for code + hybrid runtimes.
+        A runtime mock WITHOUT ``load_history`` must not blow up the
+        request — the reload becomes a no-op."""
+        app, orchestrator = _build_mock_app(chunks=["ok"])
+        # Simulate a hybrid runtime with no load_history attribute at all.
+        runtime = orchestrator.get_runtime.return_value
+        # spec=[] to make hasattr(runtime, 'load_history') False on
+        # a MagicMock that would otherwise auto-generate the attr.
+        real_runtime = MagicMock(spec=["send_message_streaming"])
+        real_runtime.send_message_streaming = runtime.send_message_streaming
+        orchestrator.get_runtime = AsyncMock(return_value=real_runtime)
+
+        with TestClient(app) as client:
+            r = _post_chat(client)
+        assert r.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# R2 Track B — U-A: display_text safety-net in voice-mode streaming
+# ---------------------------------------------------------------------------
+
+
+class TestDisplayTextSafetyNet:
+    """Voice-mode contract: an agent that emits ZERO ``<voice_*>`` tags
+    (a non-voice-shaped binding) must still yield SOMETHING to the SSE
+    consumer instead of a silent stream that trips Kerux's
+    CONSULT_FALLBACK. Achieved by accumulating ``display_text`` and
+    flushing it once at end-of-stream — only when no voice-channel
+    content was seen."""
+
+    def test_display_only_stream_reaches_sse(self):
+        """No ack/progress/summary, only display_text → the display
+        content is forwarded as a fallback chunk."""
+        from agora.voice.streaming import VoiceStreamEvent
+
+        events = [
+            VoiceStreamEvent(type="display_text", content="Hello "),
+            VoiceStreamEvent(type="display_text", content="world."),
+        ]
+        app, orchestrator = _build_mock_app(chunks=events)
+
+        with TestClient(app) as client:
+            r = _post_chat(client, extra_body={"voice_mode": True})
+        assert r.status_code == 200
+        chunks = _parse_sse_lines(r.text)
+        content = "".join(
+            c["choices"][0]["delta"].get("content", "")
+            for c in chunks
+            if isinstance(c, dict)
+        )
+        assert content == "Hello world."
+
+    def test_tagged_stream_does_not_leak_display_text(self):
+        """When voice-channel content IS present, display_text stays
+        dropped — Kerux gets the spoken track only, unchanged."""
+        from agora.voice.streaming import VoiceStreamEvent
+
+        events = [
+            VoiceStreamEvent(type="ack_text", content="Right, "),
+            VoiceStreamEvent(type="ack_text", content="checking. "),
+            VoiceStreamEvent(
+                type="display_text",
+                content="LONG DETAILED MARKDOWN\n- bullet 1\n- bullet 2 ",
+            ),
+            VoiceStreamEvent(type="summary_text", content="Done."),
+        ]
+        app, orchestrator = _build_mock_app(chunks=events)
+
+        with TestClient(app) as client:
+            r = _post_chat(client, extra_body={"voice_mode": True})
+        assert r.status_code == 200
+        chunks = _parse_sse_lines(r.text)
+        content = "".join(
+            c["choices"][0]["delta"].get("content", "")
+            for c in chunks
+            if isinstance(c, dict)
+        )
+        assert "MARKDOWN" not in content
+        assert "bullet" not in content
+        # And the voice-channel content DID reach.
+        assert "Right," in content
+        assert "checking." in content
+        assert "Done." in content
+
+    def test_non_voice_mode_stream_unaffected(self):
+        """The safety-net is voice-mode-only. Non-voice mode's chunk
+        emission is byte-identical to 7.4a — ``must NOT break``."""
+        app, orchestrator = _build_mock_app(
+            chunks=["Plain ", "text ", "response."],
+        )
+        with TestClient(app) as client:
+            r = _post_chat(client)  # default: no extra_body → non-voice
+        assert r.status_code == 200
+        chunks = _parse_sse_lines(r.text)
+        content = "".join(
+            c["choices"][0]["delta"].get("content", "")
+            for c in chunks
+            if isinstance(c, dict)
+        )
+        assert content == "Plain text response."

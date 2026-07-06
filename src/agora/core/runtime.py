@@ -95,6 +95,39 @@ def _resolve_hard_budgets(agent_config) -> tuple[int, float]:
     return int(hard_s), float(hard_cost)
 
 
+def _merge_message_content(a: Any, b: Any) -> Any:
+    """Merge two message contents for coalescing same-role turns.
+
+    Used by :meth:`AgentRuntime._coalesce_consecutive_roles`. Two
+    plain strings join with a blank line between them (mirrors the
+    natural paragraph break a human would use). Any block-list side
+    triggers block-mode: a plain string is coerced to a single
+    ``{"type": "text", "text": …}`` block, and the two block
+    sequences concatenated in order.
+    """
+    a_is_list = isinstance(a, list)
+    b_is_list = isinstance(b, list)
+    if not a_is_list and not b_is_list:
+        # Two plain strings — join with a blank line so the merged
+        # turn reads as two paragraphs rather than a runthrough.
+        a_str = a if isinstance(a, str) else ""
+        b_str = b if isinstance(b, str) else ""
+        if not a_str:
+            return b_str
+        if not b_str:
+            return a_str
+        return f"{a_str}\n\n{b_str}"
+
+    def _as_blocks(x: Any) -> list[dict[str, Any]]:
+        if isinstance(x, list):
+            return list(x)
+        if isinstance(x, str) and x:
+            return [{"type": "text", "text": x}]
+        return []
+
+    return _as_blocks(a) + _as_blocks(b)
+
+
 # ---------------------------------------------------------------------------
 # Voice mode instruction block (injected when TTS is active)
 # ---------------------------------------------------------------------------
@@ -610,22 +643,39 @@ class AgentRuntime:
         role: str,
         content: str,
         attachments: list[Attachment] | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> None:
         """Save a single conversation turn to PostgreSQL.
 
         If attachments are provided and an AttachmentManager is available,
         the files are saved to disk and their metadata is stored in the
         JSON metadata column. The text portion goes in the content column.
+
+        R2 Track B — U-A: ``metadata`` is optional provenance data
+        (channel + generator, e.g. ``{"channel":"voice","generator":
+        "claude"}``) merged into the JSON metadata column alongside
+        any attachment metadata. Preserves the attachment path
+        byte-identically: when attachments are present the
+        ``{"attachments": [...]}`` payload is written the same way it
+        always was, and the ``metadata`` kwarg's fields are added
+        on top. When both are absent the column stays ``"{}"``.
         """
         now = datetime.now(UTC)
         metadata_json = "{}"
 
+        combined_meta: dict[str, Any] = {}
         if attachments and self.attachment_manager:
             turn_id = uuid.uuid4().hex[:8]
             meta_list = self.attachment_manager.save(
                 self.config.agent_id, turn_id, attachments,
             )
-            metadata_json = json.dumps({"attachments": meta_list})
+            combined_meta["attachments"] = meta_list
+        if metadata:
+            # Explicit provenance fields (channel/generator/etc.) win
+            # only over their own keys — attachments are untouched.
+            combined_meta.update(metadata)
+        if combined_meta:
+            metadata_json = json.dumps(combined_meta)
 
         await self.db.execute(
             """INSERT INTO conversations (agent_id, role, content, metadata, timestamp)
@@ -724,6 +774,61 @@ class AgentRuntime:
     # -----------------------------------------------------------------
     # Message format translation (pre-V2 bridge)
     # -----------------------------------------------------------------
+
+    @staticmethod
+    def _coalesce_consecutive_roles(
+        messages: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Merge adjacent same-role entries.
+
+        Anthropic's Messages API 400s on consecutive same-role rows
+        (``AnthropicProvider._translate_messages`` is a passthrough, so
+        the runtime's shape reaches the API verbatim). Well-formed
+        histories always alternate; this helper fires only on
+        malformed input — e.g. an escalated user turn following a
+        DANGLING user row left behind when a prior call errored
+        BETWEEN the entry ``save_turn("user", …)`` and the exit
+        ``save_turn("assistant", …)``. Without coalescing the next
+        escalation would produce ``[user, user]`` after reload and 400
+        every subsequent call for that agent until the DB row is
+        manually removed.
+
+        R2 Track B — U-A. Called at message-assembly time (after
+        ``list(self._history)`` + the runtime's own ``save_turn`` have
+        both run) because the consecutive pair only forms once the
+        newly-appended user turn is next to the dangling one; running
+        it inside ``load_history`` would be too early.
+
+        Semantics:
+          - Return a fresh list; do NOT mutate ``self._history`` or
+            the passed entries.
+          - Adjacent same-role: content merged. Two ``str`` contents
+            are joined with ``"\\n\\n"``. Any block-list content
+            triggers block-mode: string sides are coerced to a
+            single ``{"type": "text", "text": …}`` block, and the
+            two block lists concatenated.
+          - No-op on a well-formed alternating history — a well-
+            behaved caller never pays a cost.
+        """
+        if not messages:
+            return []
+        out: list[dict[str, Any]] = []
+        for msg in messages:
+            if out and out[-1].get("role") == msg.get("role"):
+                prev = out[-1]
+                out[-1] = {
+                    "role": prev.get("role"),
+                    "content": _merge_message_content(
+                        prev.get("content"), msg.get("content"),
+                    ),
+                }
+                continue
+            # Fresh dict so a downstream mutation can't leak back.
+            out.append({
+                "role": msg.get("role"),
+                "content": msg.get("content"),
+            })
+        return out
 
     @staticmethod
     def _prepare_messages_for_api(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1069,7 +1174,13 @@ class AgentRuntime:
             # Build messages for API call (with cache-aware system prompt)
             system_prompt_blocks = await self.assemble_system_prompt_blocks()
             system_prompt = "\n\n---\n\n".join(b["text"] for b in system_prompt_blocks)
-            messages = list(self._history)
+            # R2 Track B — U-A: coalesce runs on ``list(self._history)``
+            # BEFORE ``_prepare_messages_for_api`` so a dangling-user
+            # row (left behind by a prior errored escalation) plus the
+            # newly-appended user turn are merged before the Anthropic
+            # provider's passthrough ``_translate_messages`` forwards
+            # them and the API 400s on consecutive same-role.
+            messages = self._coalesce_consecutive_roles(list(self._history))
             api_messages = self._prepare_messages_for_api(messages)
             tools = self._get_all_tools()
 
@@ -1381,11 +1492,21 @@ class AgentRuntime:
             )
 
         final_status = AgentExecutionStatus.COMPLETED
+        # R2 Track B — U-A: escalated writes in voice mode get
+        # provenance metadata so they're distinguishable from Kerux's
+        # locally-authored turns (``{"channel":"voice","generator":
+        # "local"}`` — written via ``POST /history/append``). Off in
+        # non-voice mode to keep the existing rows byte-identical.
+        turn_meta: dict[str, Any] | None = (
+            {"channel": "voice", "generator": "claude"}
+            if voice_mode else None
+        )
         try:
             # Save user turn — skipped for ephemeral wake-ups.
             if not ephemeral:
                 await self.save_turn(
                     "user", user_input, attachments=attachments,
+                    metadata=turn_meta,
                 )
 
             # Auto-compact if context window is getting full
@@ -1406,7 +1527,11 @@ class AgentRuntime:
                 voice_mode_override=voice_mode,
             )
             system_prompt = "\n\n---\n\n".join(b["text"] for b in system_prompt_blocks)
-            messages = list(self._history)
+            # R2 Track B — U-A: see :meth:`send_message` for the full
+            # rationale. The streaming path is where escalations
+            # actually run, so dangling-user rows from prior errored
+            # escalations most commonly bite here.
+            messages = self._coalesce_consecutive_roles(list(self._history))
             api_messages = self._prepare_messages_for_api(messages)
             tools = self._get_all_tools()
 
@@ -1483,7 +1608,9 @@ class AgentRuntime:
                     # Skipped for ephemeral wake-ups.
                     self._log_usage(usage)
                     if not ephemeral:
-                        await self.save_turn("assistant", full_text)
+                        await self.save_turn(
+                            "assistant", full_text, metadata=turn_meta,
+                        )
                     return
 
             if budget_exit:
@@ -1491,7 +1618,9 @@ class AgentRuntime:
                 # conversation state stays consistent (Section 6.5).
                 # Skipped for ephemeral wake-ups.
                 if last_full_text and not ephemeral:
-                    await self.save_turn("assistant", last_full_text)
+                    await self.save_turn(
+                        "assistant", last_full_text, metadata=turn_meta,
+                    )
                 label = (
                     "time budget"
                     if final_status == AgentExecutionStatus.TIMEOUT

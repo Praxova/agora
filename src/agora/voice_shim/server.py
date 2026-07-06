@@ -22,11 +22,13 @@ without touching the request path or auth.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -230,6 +232,135 @@ def _attach_routes(app: FastAPI) -> None:
             ],
         }
 
+    @app.post(
+        "/history/append",
+        dependencies=[Depends(verify_request_auth)],
+    )
+    async def history_append(request: Request) -> JSONResponse:
+        """Append one turn directly into ``conversations``.
+
+        R2 Track B — U-A. Kerux writes its LOCAL voice turns here so
+        subsequent escalations reload them into the runtime's
+        history. The shim's ``send_message_streaming`` path already
+        persists BOTH the user and assistant turn of an escalation
+        via the runtime's own ``save_turn`` — Kerux must never route
+        escalated turns through this endpoint or they double-write.
+
+        Body::
+
+            {
+                "agent": "<agent_id>",
+                "role": "user" | "assistant",
+                "content": "<text>",
+                "metadata": {...}   // optional
+            }
+
+        Behaviour:
+
+          - ``agent`` must resolve in the registry — 404 on miss.
+          - ``role`` must be ``"user"`` or ``"assistant"`` — 400 on
+            miss.
+          - ``content`` must be a non-empty string — 400 on miss.
+          - ``metadata`` defaults to
+            ``{"channel":"voice","generator":"local"}`` when absent;
+            used verbatim when present.
+          - Inserts DIRECTLY into ``app.state.db`` — does NOT call
+            ``orchestrator.get_runtime``. Materialising a runtime
+            just to write one row would boot the agent's MCP
+            subprocesses, which is wasteful and fragile for a
+            single-INSERT operation. The escalation reload above
+            picks the row up from Postgres, so any cached runtime's
+            in-memory staleness between append and reload is
+            irrelevant to Kerux's protocol.
+
+        Returns 202 with a small JSON ack.
+        """
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise openai_error(
+                status_code=400,
+                message="Request body is not valid JSON.",
+                code="invalid_json",
+            ) from exc
+
+        if not isinstance(body, dict):
+            raise openai_error(
+                status_code=400,
+                message="Request body must be a JSON object.",
+                code="invalid_request",
+            )
+
+        agent_id = body.get("agent")
+        role = body.get("role")
+        content = body.get("content")
+        metadata = body.get("metadata")
+
+        if not isinstance(agent_id, str) or not agent_id.strip():
+            raise openai_error(
+                status_code=400,
+                message="'agent' is required.",
+                code="missing_agent",
+            )
+        if role not in ("user", "assistant"):
+            raise openai_error(
+                status_code=400,
+                message=(
+                    "'role' must be either 'user' or 'assistant'."
+                ),
+                code="invalid_role",
+            )
+        if not isinstance(content, str) or not content.strip():
+            raise openai_error(
+                status_code=400,
+                message="'content' must be a non-empty string.",
+                code="invalid_content",
+            )
+        if metadata is not None and not isinstance(metadata, dict):
+            raise openai_error(
+                status_code=400,
+                message="'metadata' must be an object when present.",
+                code="invalid_metadata",
+            )
+
+        registry: AgentRegistry = request.app.state.registry
+        if registry.get(agent_id) is None:
+            raise openai_error(
+                status_code=404,
+                message=f"Unknown agent {agent_id!r}.",
+                error_type="invalid_request_error",
+                code="agent_not_found",
+            )
+
+        # Default provenance identifies Kerux-authored local turns
+        # explicitly so a future audit can tell them apart from
+        # runtime-authored escalation rows (which the runtime tags
+        # with ``generator:"claude"``).
+        if metadata is None:
+            metadata = {"channel": "voice", "generator": "local"}
+
+        db: Database = request.app.state.db
+        await db.execute(
+            """INSERT INTO conversations
+               (agent_id, role, content, metadata, timestamp)
+               VALUES ($1, $2, $3, $4, $5)""",
+            agent_id, role, content,
+            json.dumps(metadata), datetime.now(UTC),
+        )
+
+        logger.info(
+            "voice-shim: /history/append %s / %s / %d chars",
+            agent_id, role, len(content),
+        )
+        return JSONResponse(
+            status_code=202,
+            content={
+                "status": "accepted",
+                "agent": agent_id,
+                "role": role,
+            },
+        )
+
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
         # Unauthenticated liveness probe. Used by Phase 7.5's
@@ -322,6 +453,18 @@ async def _handle_chat_completion(request: Request) -> Any:
     )
 
     runtime = await orchestrator.get_runtime(agent_id)
+
+    # R2 Track B — U-A: reload the agent's history from Postgres so
+    # this escalation sees the persisted thread — including turns
+    # that Kerux wrote directly via ``POST /history/append`` and any
+    # older turns from before this shim process started
+    # (``get_runtime`` leaves the runtime's ``_history`` as ``[]``
+    # by default; without this reload an escalation only sees turns
+    # written after the shim process booted). ``hasattr`` guards the
+    # code / hybrid runtimes — the hybrid ``load_history`` returns
+    # ``[]`` by design so calling it there is a cheap no-op.
+    if hasattr(runtime, "load_history"):
+        await runtime.load_history()
 
     # Phase 7.4b: voice_mode is now honoured. The runtime's @overload
     # narrows the yield type based on the flag; the streaming module

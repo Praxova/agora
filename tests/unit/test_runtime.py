@@ -745,3 +745,170 @@ class TestAttachmentIntegration:
         image_block = user_msg["content"][0]
         assert image_block["type"] == "image"
         assert "source" in image_block
+
+
+# ---------------------------------------------------------------------------
+# R2 Track B — U-A: _coalesce_consecutive_roles (pure static helper)
+# ---------------------------------------------------------------------------
+
+
+class TestCoalesceConsecutiveRoles:
+    """Pure-helper tests — no fixtures, no DB. The helper is the guard
+    against Anthropic 400ing on consecutive same-role messages when
+    a prior errored escalation left a dangling user row in Postgres.
+
+    Ordering that the helper is designed for::
+
+        [ …, asst, user(dangling) ]                # after load_history
+        [ …, asst, user(dangling), user(new) ]     # after save_turn
+                             ^^^^^ ^^^^^^^^^
+                             consecutive pair forms HERE
+        list(self._history)   →   coalesce   →   API-safe messages
+    """
+
+    def test_empty_list_returns_empty_list(self):
+        assert AgentRuntime._coalesce_consecutive_roles([]) == []
+
+    def test_alternating_history_is_a_no_op(self):
+        """A well-formed alternating history must pass through
+        unchanged content-wise (fresh dicts are fine)."""
+        original = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "user", "content": "how are you?"},
+        ]
+        result = AgentRuntime._coalesce_consecutive_roles(original)
+        assert len(result) == 3
+        assert [m["role"] for m in result] == [
+            "user", "assistant", "user",
+        ]
+        assert [m["content"] for m in result] == [
+            "hi", "hello", "how are you?",
+        ]
+
+    def test_dangling_user_plus_new_user_merges(self):
+        """The main defensive case: a dangling user row (prior
+        escalation errored between the entry user save and the
+        assistant save) followed by the newly-appended user turn."""
+        history = [
+            {"role": "user", "content": "first ask"},
+            {"role": "assistant", "content": "here it is"},
+            {"role": "user", "content": "dangling from an error"},
+            {"role": "user", "content": "the new escalation"},
+        ]
+        result = AgentRuntime._coalesce_consecutive_roles(history)
+        assert [m["role"] for m in result] == [
+            "user", "assistant", "user",
+        ]
+        assert result[-1]["content"] == (
+            "dangling from an error\n\nthe new escalation"
+        )
+        # Consecutive-same-role has been eliminated — the messages
+        # are safe to forward to Anthropic's passthrough translator.
+        roles = [m["role"] for m in result]
+        assert all(
+            roles[i] != roles[i + 1]
+            for i in range(len(roles) - 1)
+        )
+
+    def test_three_consecutive_same_role_merges_all(self):
+        """More than two in a row (rare but possible if multiple
+        prior escalations died at entry) collapse into one turn."""
+        history = [
+            {"role": "user", "content": "a"},
+            {"role": "user", "content": "b"},
+            {"role": "user", "content": "c"},
+        ]
+        result = AgentRuntime._coalesce_consecutive_roles(history)
+        assert len(result) == 1
+        assert result[0]["role"] == "user"
+        assert result[0]["content"] == "a\n\nb\n\nc"
+
+    def test_alternating_after_dangling_still_alternates(self):
+        """A dangling pair EARLY in the history doesn't stop the
+        rest of it from behaving well."""
+        history = [
+            {"role": "user", "content": "u1"},
+            {"role": "user", "content": "u2"},  # dangling from error
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u3"},
+        ]
+        result = AgentRuntime._coalesce_consecutive_roles(history)
+        assert [m["role"] for m in result] == [
+            "user", "assistant", "user",
+        ]
+        assert result[0]["content"] == "u1\n\nu2"
+
+    def test_string_plus_blocks_merges_as_blocks(self):
+        """When one side is block-list content (e.g. attachments)
+        and the other is plain text, the merged content becomes a
+        single block list with the string coerced to a text block."""
+        history = [
+            {"role": "user", "content": "prior ask"},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "media_type": "image/png",
+                        "data": "b64==",
+                    },
+                    {"type": "text", "text": "here's a screenshot"},
+                ],
+            },
+        ]
+        result = AgentRuntime._coalesce_consecutive_roles(history)
+        assert len(result) == 1
+        content = result[0]["content"]
+        assert isinstance(content, list)
+        # Prior string coerced to a text block, then the image and
+        # text blocks from the second turn, in order.
+        assert content[0] == {"type": "text", "text": "prior ask"}
+        assert content[1]["type"] == "image"
+        assert content[2]["type"] == "text"
+        assert content[2]["text"] == "here's a screenshot"
+
+    def test_blocks_plus_blocks_concatenates(self):
+        """Two block-list turns → their blocks concatenated."""
+        history = [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "part 1"}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "part 2"}],
+            },
+        ]
+        result = AgentRuntime._coalesce_consecutive_roles(history)
+        assert len(result) == 1
+        assert result[0]["content"] == [
+            {"type": "text", "text": "part 1"},
+            {"type": "text", "text": "part 2"},
+        ]
+
+    def test_does_not_mutate_input(self):
+        """The helper must not mutate self._history — it builds fresh
+        dicts so a downstream provider translation can't leak back."""
+        history = [
+            {"role": "user", "content": "a"},
+            {"role": "user", "content": "b"},
+        ]
+        # Take a snapshot of the input for comparison.
+        before = [dict(m) for m in history]
+        _ = AgentRuntime._coalesce_consecutive_roles(history)
+        # Same content, same length after the call.
+        assert history == before
+
+    def test_assistant_consecutive_also_merges(self):
+        """Symmetric handling for assistant rows (defensive — the
+        runtime shouldn't produce these, but the helper shouldn't
+        depend on that assumption)."""
+        history = [
+            {"role": "assistant", "content": "one"},
+            {"role": "assistant", "content": "two"},
+        ]
+        result = AgentRuntime._coalesce_consecutive_roles(history)
+        assert result == [
+            {"role": "assistant", "content": "one\n\ntwo"},
+        ]

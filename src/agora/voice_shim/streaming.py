@@ -271,6 +271,17 @@ async def stream_runtime_with_cancellation(
         """Drive the runtime iterator and feed the chunk queue."""
         try:
             buffer = WordBoundaryBuffer() if voice_mode else None
+            # R2 Track B — U-A safety-net (voice mode only). If the
+            # agent emits NO ``<voice_*>`` tags (a non-voice-shaped
+            # binding) the channel filter drops everything and Kerux
+            # would silently fall back to CONSULT_FALLBACK. We
+            # accumulate ``display_text`` here; only flush it AFTER
+            # the stream if zero voice-channel content was seen. A
+            # voice-shaped agent (emits ≥ one ack/progress/summary)
+            # never triggers this path — its display text stays
+            # dropped, unchanged.
+            display_accum: list[str] = []
+            saw_voice_channel = False
             raw = runtime_call()
             # runtime_call may return either an async iterator directly
             # or a coroutine that resolves to one — depends on whether
@@ -284,7 +295,17 @@ async def stream_runtime_with_cancellation(
                 if voice_mode:
                     text = voice_event_to_text(item)
                     if text is None:
+                        # Not a voice-channel event. Salvage
+                        # display_text content in case the whole
+                        # stream turns out to be tag-less. Every
+                        # other event type (lifecycle open/close,
+                        # anything unknown) is still dropped.
+                        if getattr(item, "type", None) == "display_text":
+                            content = getattr(item, "content", None)
+                            if isinstance(content, str) and content:
+                                display_accum.append(content)
                         continue
+                    saw_voice_channel = True
                     assert buffer is not None
                     emit = buffer.add(text)
                     if emit:
@@ -296,6 +317,16 @@ async def stream_runtime_with_cancellation(
                 remainder = buffer.flush()
                 if remainder:
                     await chunk_queue.put(remainder)
+            # Safety-net flush: agent emitted zero voice-channel
+            # content but did emit display_text. Forward it as one
+            # chunk so Kerux gets SOMETHING rather than a silent
+            # stream. Kerux rechunks to words downstream.
+            if (
+                voice_mode
+                and not saw_voice_channel
+                and display_accum
+            ):
+                await chunk_queue.put("".join(display_accum))
         finally:
             await chunk_queue.put(_PRODUCER_DONE)
 
