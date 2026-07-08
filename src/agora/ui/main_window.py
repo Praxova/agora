@@ -96,6 +96,21 @@ class MainWindow(QMainWindow):
         from agora.ui.voice_subprocess import VoiceServiceLifecycle
         self._voice_lifecycle = VoiceServiceLifecycle()
 
+        # R2 Track B — U-E: Kerux voice control-plane client. The GUI
+        # reads Kerux's binding on load and writes ``/bind`` on user
+        # agent selection. Kerux owns the binding (persists it via
+        # U-C, restores it on its own restart); we're a
+        # read-reflect-write mirror. ``_suppress_bind`` gates writes
+        # for the whole load-reflect window so the sidebar's auto-
+        # select on first ``addItem`` doesn't clobber Kerux's current
+        # binding before we've read it. The flag is cleared in
+        # ``_reflect_binding``'s ``finally`` — always fires, including
+        # the Kerux-down (``agent_id=None``) branch — so a subsequent
+        # user selection is guaranteed to write again.
+        from agora.ui.kerux_control import KeruxControlClient
+        self._kerux = KeruxControlClient(self)
+        self._suppress_bind = False
+
         self._bus_viewer: BusViewer | None = None
         self._triage_review_panel: TriageReviewPanel | None = None
         self._escalation_panel: EscalationPanel | None = None
@@ -518,10 +533,27 @@ class MainWindow(QMainWindow):
                     "Event-driven daemon start failed", exc_info=True,
                 )
 
+            # R2 Track B — U-E: gate the entire load-reflect window
+            # BEFORE ``_populate_agent_list`` runs. The sidebar's
+            # first ``addItem`` auto-selects row 0 synchronously,
+            # which fires ``_on_agent_selected``; if the flag weren't
+            # already set here that auto-select would POST
+            # ``/bind row0`` and clobber Kerux's real binding before
+            # we've even read it. Cleared in ``_reflect_binding``'s
+            # ``finally`` — always fires, even when Kerux is down.
+            self._suppress_bind = True
+
             self._populate_agent_list()
             self._status_bar.showMessage(
                 f"Ready — {len(self._agents)} agent(s) loaded", 5000
             )
+
+            # Fire the async read; the callback flips ``_suppress_bind``
+            # back to False and (if Kerux is up + has a real binding)
+            # selects the corresponding sidebar row. That row-select
+            # goes through ``_on_agent_selected`` too, but with the
+            # suppression flag still set — no /bind write-back.
+            self._kerux.fetch_binding(self._reflect_binding)
 
             # Provider health is now driven by real message traffic —
             # no polling timer here. Each ChatWidget calls
@@ -704,6 +736,35 @@ class MainWindow(QMainWindow):
     # Event handlers
     # -----------------------------------------------------------------
 
+    def _reflect_binding(self, agent_id: str | None) -> None:
+        """R2 Track B — U-E: mirror Kerux's current binding into the
+        sidebar selection. Kerux owns the binding (persists it via
+        U-C, restores on its own restart); this callback is where
+        the GUI catches up on load.
+
+        Called by :class:`KeruxControlClient` after
+        ``fetch_binding``. Always fires, INCLUDING the Kerux-down
+        branch (``agent_id=None``) — the ``finally`` clears
+        ``_suppress_bind`` so a subsequent user click writes again.
+        Selecting the row fires ``_on_agent_selected``, but the
+        suppression flag is still true at that moment so the
+        reflected value isn't written back.
+        """
+        try:
+            if agent_id:
+                for i in range(self._agent_list.count()):
+                    item = self._agent_list.item(i)
+                    if item is None:
+                        continue
+                    if item.data(Qt.ItemDataRole.UserRole) == agent_id:
+                        self._agent_list.setCurrentItem(item)
+                        break
+        finally:
+            # ALWAYS clears — Kerux-down, unknown agent, exception:
+            # every path leaves the flag False so the next real user
+            # selection writes /bind again.
+            self._suppress_bind = False
+
     def _on_agent_selected(
         self, current: QListWidgetItem | None, previous: QListWidgetItem | None
     ) -> None:
@@ -718,6 +779,16 @@ class MainWindow(QMainWindow):
 
         self._active_agent_id = agent_id
         logger.info("Selected agent: %s", agent_id)
+
+        # R2 Track B — U-E: mirror the user's selection to Kerux so a
+        # subsequent voice consult escalates to (and writes history
+        # for) this agent. Fire-and-forget — Kerux may be down, and
+        # in that case the debug log is the only signal. Suppressed
+        # during load-reflect so we don't clobber Kerux's real
+        # binding with whatever the sidebar auto-selected on
+        # ``addItem`` before ``fetch_binding`` returned.
+        if not self._suppress_bind:
+            self._kerux.bind(agent_id)
 
         # Update status bar with provider info
         pcfg = config.get_provider_config()
