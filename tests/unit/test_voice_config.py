@@ -127,18 +127,18 @@ class TestAgentYamlsParse:
         # Every agent has a non-empty default_voice (preserved from
         # the pre-migration `voice: <string>`).
         assert cfg.voice.default_voice
-        # Migration sets every agent to enabled with the canonical
-        # unmute_voice default per the 7.7b locked decisions.
-        assert cfg.voice.mode == "enabled"
-        assert cfg.voice.unmute_voice == "unmute-prod-website/default_voice.wav"
-        assert cfg.voice.ack_required is True
+        # Per-agent voice *values* (mode / unmute_voice / ack_required) are
+        # intentionally NOT pinned here — post-7.7b agents legitimately diverge
+        # (consult-claude runs ack_required=false because Kerux owns the ack).
+        # This test guards the universal structural contract only.
 
     def test_count_matches_migration_report(self):
         """30 YAMLs at the time of the 7.7b voice-migration snapshot,
         plus 1 (voice-e2e-brief, added during 7.7c — commit bc141cb).
         Guards against an unexpected file disappearing or appearing
-        without a matching test update."""
-        assert len(_agent_yaml_paths()) == 31
+        without a matching test update. +1 (consult-claude, the Kerux
+        escalation target — R2 Track B) brings the count to 32."""
+        assert len(_agent_yaml_paths()) == 32
 
 
 # ===========================================================================

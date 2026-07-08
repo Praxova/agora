@@ -18,12 +18,16 @@ capabilities:
 - general reasoning and knowledge for relayed spoken questions
 model: claude-opus-4-8
 max_tokens: 8192
-thinking_budget_tokens: 10000  # presence enables adaptive thinking on Opus 4.7+/Fable
+# thinking_budget_tokens: 10000  # DISABLED 2026-06-24: thinking-on made the agent
+#   resolve easy questions inside the thinking block and stream only a casual closer
+#   ("That one's easy.") as spoken content — same failure mode as the classifier (S4b).
+#   Off -> the answer lands in content; also lower latency and cost on the escalation
+#   path. Re-enable only if hard-question answer quality regresses.
 voice:
   mode: enabled
   default_voice: af_heart
   unmute_voice: unmute-prod-website/default_voice.wav
-  ack_required: true
+  ack_required: false  # Kerux owns the ack (ACK_POOL) post-Unmute-pivot; the agent shouldn't ack
 system_prompt: |
   You are the reasoning backstop for a voice assistant named Kerux. Kerux runs
   a small local model that handles simple conversation, and relays the harder
