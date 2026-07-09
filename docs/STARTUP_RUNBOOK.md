@@ -8,7 +8,7 @@
 
 ## TL;DR — the order
 
-1. **Docker stack** (postgres + unmute STT/TTS/backend) — usually already up after reboot. Verify only.
+1. **Docker stack** (postgres + unmute STT/TTS/backend + hybrid-llm on 8081) — usually already up after reboot. Verify only.
 2. **Whisper** — only if you want Push-To-Talk fallback. **Off by default** (disabled to free ~4 GB VRAM). Skip for normal duplex voice.
 3. **llama-server** (Kerux's local 4B) — manual, pin `--device Vulkan0`.
 4. **Kerux** server — manual.
@@ -30,6 +30,7 @@ Then point Unmute at Kerux (one-time env, persists) and test.
 | 8003 | Agora audio service (spawned by the GUI) | ❌ via GUI |
 | 8004 | Kerux | ❌ manual |
 | 8080 | llama-server (Vulkan, the local 4B) | ❌ manual |
+| 8081 | Hybrid llama-server (30B-A3B, CPU, `agora-hybrid-llm`) | ✅ Docker |
 | 8880 | Kokoro TTS | (per voice setup) |
 
 ---
@@ -51,6 +52,31 @@ If the stack is NOT up (e.g., Docker didn't start):
 cd ~/projects/agora
 docker compose -f docker-compose.unmute.yml up -d
 ```
+
+---
+
+## Step 1b — Hybrid llama-server (30B-A3B, CPU) — Docker, auto-start
+
+The hybrid brain's local model (`agora-hybrid-llm`, port 8081) is a Docker service
+with `restart: unless-stopped`, so — like postgres and the moshi containers — it
+**comes back on its own after a reboot. Verify, don't relaunch.** It's separate from
+the Vulkan local-4B llama-server on 8080 (Step 3) and from the voice stack: its own
+compose file, CPU-only, no GPU/VRAM.
+
+```bash
+docker ps --format '{{.Names}}\t{{.Status}}' | grep agora-hybrid-llm    # expect: healthy
+curl -s http://localhost:8081/health                                     # → {"status":"ok"} once warm
+```
+
+First-ever bring-up (once), or if the container is missing — needs `AGORA_HYBRID_MODEL`
+set (the 30B-A3B GGUF path; see `.env.example`):
+```bash
+cd ~/projects/agora
+docker compose -f docker-compose.hybrid.yml up -d
+```
+> The ~18 GB model loads on CPU — the healthcheck has a 180 s `start_period`, so the
+> container reads "health: starting" for up to ~3 min before it flips to "healthy".
+> That's the model warming up, not a hang.
 
 ---
 
@@ -156,6 +182,7 @@ This usually persists across reboots if set in the unmute config rather than a s
 ```bash
 echo "docker:"; docker ps --format '  {{.Names}}: {{.Status}}'
 echo "whisper (should be inactive/disabled):"; systemctl is-active whisper-stt
+echo "hybrid-llm (8081, Docker):"; curl -s http://localhost:8081/health || echo "  DOWN — start step 1b"
 echo "llama-server:"; curl -s http://localhost:8080/health || echo "  DOWN — start step 3"
 echo "kerux:";    curl -s http://localhost:8004/healthz || echo "  DOWN — start step 4"
 echo "shim:";     curl -s http://localhost:8002/healthz || echo "  DOWN — start step 5"

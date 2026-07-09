@@ -1,0 +1,41 @@
+# Agora Hybrid brain (UG-3) — the local 30B-A3B llama-server behind the
+# openai_compatible provider (the `tool-proxy` agent, UG-2).
+#
+# WHY a separate compose file: this composes INDEPENDENTLY of the voice
+# (docker-compose.unmute.yml) and postgres (docker-compose.yml) stacks. All
+# consumers are host-side (GUI orchestrator, FastMCP bridge, voice-shim), so the
+# container just publishes 8081 to the host — everything reaches it at
+# localhost:8081 (matches UG-2's tool-proxy.yaml provider.endpoint).
+#
+# BRING-UP (once):  docker compose -f docker-compose.hybrid.yml up -d
+# Thereafter `restart: unless-stopped` brings it back on reboot (ruling H4),
+# like the moshi/postgres containers — no manual step. See docs/STARTUP_RUNBOOK.md.
+#
+# MODEL: set AGORA_HYBRID_MODEL to the 30B-A3B GGUF path (.env / .env.example).
+#
+# PERF (U-F benchmark, Zen4/AVX-512 CPU, -t 16): PP ~145 / TG ~13.5 tok/s. The
+# official CPU image uses runtime ISA dispatch (GGML_CPU_ALL_VARIANTS) and should
+# select AVX-512 on this host; if `llama-bench` lags U-F materially, swap `image:`
+# for a custom `-DGGML_NATIVE=ON` build (docker/hybrid-llm.Dockerfile).
+
+services:
+  hybrid-llm:
+    image: ghcr.io/ggml-org/llama.cpp:server     # see UG-3 image decision; swap for a custom build if perf lags
+    container_name: agora-hybrid-llm
+    restart: unless-stopped
+    ports:
+      - "8081:8081"
+    volumes:
+      - ${AGORA_HYBRID_MODEL:?Set AGORA_HYBRID_MODEL to the 30B-A3B GGUF path}:/models/hybrid.gguf:ro
+    command: >
+      -m /models/hybrid.gguf
+      --host 0.0.0.0 --port 8081
+      -c 16384 -t 16 -ngl 0
+      --jinja --reasoning-format none
+      -a qwen3-coder-30b-a3b
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8081/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 180s      # ~18 GB model load on CPU is slow — don't flap during warmup
