@@ -1,7 +1,7 @@
 """Tests for the hybrid cloud/local tool execution module.
 
-Tests cover: models (TaskRequest, TaskResult), LocalToolAgent, and
-ResultCompressor. Uses MockProvider from conftest and a local
+Tests cover: models (TaskRequest, TaskResult), execute_tool_task (the extracted
+batch loop), and ResultCompressor. Uses MockProvider from conftest and a local
 MockMCPManager for MCP interactions.
 """
 
@@ -19,7 +19,7 @@ from agora.hybrid.models import (
     TaskStatus,
     ToolCallRecord,
 )
-from agora.hybrid.local_agent import LocalToolAgent
+from agora.hybrid.executor import _format_task_message, execute_tool_task
 from agora.hybrid.compressor import ResultCompressor
 from agora.providers.base import (
     LLMProvider,
@@ -263,20 +263,19 @@ class TestModels:
 
 
 # ===========================================================================
-# LocalToolAgent tests
+# execute_tool_task (the extracted batch loop) tests
 # ===========================================================================
 
 
-class TestLocalToolAgent:
+class TestExecuteToolTask:
     @pytest.mark.asyncio
     async def test_local_agent_simple_task(self):
         """Mock provider returns text (no tools) -> COMPLETED."""
         provider = MockProviderForHybrid(responses=[("TASK COMPLETE", [])])
         mcp = MockMCPManager(tools={"read_file": "data"})
-        agent = LocalToolAgent(provider=provider, mcp_manager=mcp)
 
         request = TaskRequest(task="List files", task_id="t1")
-        result = await agent.execute_task(request)
+        result = await execute_tool_task(provider, mcp, request)
 
         assert result.status == TaskStatus.COMPLETED
         assert result.task_id == "t1"
@@ -293,10 +292,9 @@ class TestLocalToolAgent:
             ("TASK COMPLETE", []),
         ])
         mcp = MockMCPManager(tools={"read_file": "file data here"})
-        agent = LocalToolAgent(provider=provider, mcp_manager=mcp)
 
         request = TaskRequest(task="Read /tmp/x", task_id="t2")
-        result = await agent.execute_task(request)
+        result = await execute_tool_task(provider, mcp, request)
 
         assert result.status == TaskStatus.COMPLETED
         assert result.total_tools == 1
@@ -326,10 +324,9 @@ class TestLocalToolAgent:
             return await original_call(name, arguments)
 
         mcp.call_tool = failing_call
-        agent = LocalToolAgent(provider=provider, mcp_manager=mcp)
 
         request = TaskRequest(task="Try bad tool", task_id="t3")
-        result = await agent.execute_task(request)
+        result = await execute_tool_task(provider, mcp, request)
 
         # Task should still complete (error is recorded, not fatal)
         assert result.status == TaskStatus.COMPLETED
@@ -350,10 +347,9 @@ class TestLocalToolAgent:
             raise RuntimeError("Everything is broken")
 
         mcp.call_tool = always_fail
-        agent = LocalToolAgent(provider=provider, mcp_manager=mcp)
 
         request = TaskRequest(task="Fail", task_id="t4")
-        result = await agent.execute_task(request)
+        result = await execute_tool_task(provider, mcp, request)
 
         assert result.status == TaskStatus.COMPLETED
         assert all(not r.success for r in result.tool_calls)
@@ -367,10 +363,9 @@ class TestLocalToolAgent:
             for i in range(20)
         ] + [("TASK COMPLETE", [])])
         mcp = MockMCPManager(tools={"read_file": "data"})
-        agent = LocalToolAgent(provider=provider, mcp_manager=mcp)
 
         request = TaskRequest(task="Read many files", task_id="t5", max_tools=3)
-        result = await agent.execute_task(request)
+        result = await execute_tool_task(provider, mcp, request)
 
         # Should have at most 3 actual tool executions
         assert result.total_tools <= 3
@@ -380,10 +375,9 @@ class TestLocalToolAgent:
         """If no MCP tools are available, return FAILED."""
         provider = MockProviderForHybrid()
         mcp = MockMCPManager(tools={})  # No tools
-        agent = LocalToolAgent(provider=provider, mcp_manager=mcp)
 
         request = TaskRequest(task="Do something", task_id="t6")
-        result = await agent.execute_task(request)
+        result = await execute_tool_task(provider, mcp, request)
 
         assert result.status == TaskStatus.FAILED
         assert "No MCP tools available" in result.error
@@ -399,10 +393,9 @@ class TestLocalToolAgent:
 
         provider.send_message = exploding_send
         mcp = MockMCPManager(tools={"read_file": "data"})
-        agent = LocalToolAgent(provider=provider, mcp_manager=mcp)
 
         request = TaskRequest(task="Will fail", task_id="t7")
-        result = await agent.execute_task(request)
+        result = await execute_tool_task(provider, mcp, request)
 
         assert result.status == TaskStatus.FAILED
         assert "Provider exploded" in result.error
@@ -422,10 +415,9 @@ class TestLocalToolAgent:
             "read_file": "contents of a",
             "search": "found: foo in bar.py",
         })
-        agent = LocalToolAgent(provider=provider, mcp_manager=mcp)
 
         request = TaskRequest(task="Read and search", task_id="t8")
-        result = await agent.execute_task(request)
+        result = await execute_tool_task(provider, mcp, request)
 
         assert result.status == TaskStatus.COMPLETED
         assert result.total_tools == 2
@@ -441,7 +433,7 @@ class TestLocalToolAgent:
             output_format=OutputFormat.STRUCTURED,
             max_tools=10,
         )
-        msg = LocalToolAgent._format_task_message(request)
+        msg = _format_task_message(request)
         assert "## Task" in msg
         assert "Search for X" in msg
         assert "## Context" in msg
@@ -453,7 +445,7 @@ class TestLocalToolAgent:
     async def test_local_agent_format_task_message_minimal(self):
         """Minimal task omits context and tool limit sections."""
         request = TaskRequest(task="Hello")
-        msg = LocalToolAgent._format_task_message(request)
+        msg = _format_task_message(request)
         assert "## Task" in msg
         assert "## Context" not in msg
         assert "Tool Limit" not in msg

@@ -1,7 +1,7 @@
 """Tests for the hybrid bridge FastMCP server.
 
 Tests use mocks — no real Ollama or MCP servers needed. The bridge's
-global state (_provider, _local_agent, etc.) is patched per-test.
+global state (_provider, _compressor, etc.) is patched per-test.
 """
 
 from __future__ import annotations
@@ -92,8 +92,8 @@ class TestConfigLoading:
 
 class TestDelegateTools:
     @pytest.mark.asyncio
-    async def test_delegate_tools_calls_local_agent(self):
-        """Mock LocalToolAgent.execute_task, verify it's called with correct TaskRequest."""
+    async def test_delegate_tools_calls_executor(self):
+        """Mock execute_tool_task, verify it's called with the correct TaskRequest."""
         mock_result = TaskResult(
             task_id="test123",
             status=TaskStatus.COMPLETED,
@@ -102,13 +102,12 @@ class TestDelegateTools:
             total_elapsed_ms=150,
         )
 
-        mock_agent = AsyncMock()
-        mock_agent.execute_task = AsyncMock(return_value=mock_result)
+        mock_execute = AsyncMock(return_value=mock_result)
 
         mock_compressor = AsyncMock()
         mock_compressor.compress = AsyncMock(return_value="Compressed summary.")
 
-        with patch("agora.hybrid.bridge._local_agent", mock_agent), \
+        with patch("agora.hybrid.bridge.execute_tool_task", mock_execute), \
              patch("agora.hybrid.bridge._compressor", mock_compressor), \
              patch("agora.hybrid.bridge._provider", MagicMock()):
 
@@ -120,8 +119,8 @@ class TestDelegateTools:
             )
 
         # Verify execute_task was called
-        mock_agent.execute_task.assert_called_once()
-        request = mock_agent.execute_task.call_args[0][0]
+        mock_execute.assert_called_once()
+        request = mock_execute.call_args[0][2]  # execute_tool_task(provider, mcp, request, rounds)
         assert request.task == "Read /tmp/test.py"
         assert request.context == "Python project"
         assert request.output_format == OutputFormat.SUMMARY
@@ -138,13 +137,12 @@ class TestDelegateTools:
             total_elapsed_ms=200,
         )
 
-        mock_agent = AsyncMock()
-        mock_agent.execute_task = AsyncMock(return_value=mock_result)
+        mock_execute = AsyncMock(return_value=mock_result)
 
         mock_compressor = AsyncMock()
         mock_compressor.compress = AsyncMock(return_value="Summary of results.")
 
-        with patch("agora.hybrid.bridge._local_agent", mock_agent), \
+        with patch("agora.hybrid.bridge.execute_tool_task", mock_execute), \
              patch("agora.hybrid.bridge._compressor", mock_compressor), \
              patch("agora.hybrid.bridge._provider", MagicMock()):
 
@@ -167,13 +165,12 @@ class TestDelegateTools:
             total_elapsed_ms=450,
         )
 
-        mock_agent = AsyncMock()
-        mock_agent.execute_task = AsyncMock(return_value=mock_result)
+        mock_execute = AsyncMock(return_value=mock_result)
 
         mock_compressor = AsyncMock()
         mock_compressor.compress = AsyncMock(return_value="Found 3 matches in src/.")
 
-        with patch("agora.hybrid.bridge._local_agent", mock_agent), \
+        with patch("agora.hybrid.bridge.execute_tool_task", mock_execute), \
              patch("agora.hybrid.bridge._compressor", mock_compressor), \
              patch("agora.hybrid.bridge._provider", MagicMock()):
 
@@ -195,8 +192,7 @@ class TestDelegateTools:
             total_elapsed_ms=100,
         )
 
-        mock_agent = AsyncMock()
-        mock_agent.execute_task = AsyncMock(return_value=mock_result)
+        mock_execute = AsyncMock(return_value=mock_result)
 
         mock_compressor = AsyncMock()
         # For full format, compressor returns raw_output unchanged
@@ -204,7 +200,7 @@ class TestDelegateTools:
             return_value="--- read_file ---\nfull file contents\n"
         )
 
-        with patch("agora.hybrid.bridge._local_agent", mock_agent), \
+        with patch("agora.hybrid.bridge.execute_tool_task", mock_execute), \
              patch("agora.hybrid.bridge._compressor", mock_compressor), \
              patch("agora.hybrid.bridge._provider", MagicMock()):
 
@@ -224,13 +220,12 @@ class TestDelegateTools:
             error="Tool read_file failed: Permission denied",
         )
 
-        mock_agent = AsyncMock()
-        mock_agent.execute_task = AsyncMock(return_value=mock_result)
+        mock_execute = AsyncMock(return_value=mock_result)
 
         mock_compressor = AsyncMock()
         mock_compressor.compress = AsyncMock(return_value="Partial results.")
 
-        with patch("agora.hybrid.bridge._local_agent", mock_agent), \
+        with patch("agora.hybrid.bridge.execute_tool_task", mock_execute), \
              patch("agora.hybrid.bridge._compressor", mock_compressor), \
              patch("agora.hybrid.bridge._provider", MagicMock()):
 
@@ -250,13 +245,12 @@ class TestDelegateTools:
             total_elapsed_ms=50,
         )
 
-        mock_agent = AsyncMock()
-        mock_agent.execute_task = AsyncMock(return_value=mock_result)
+        mock_execute = AsyncMock(return_value=mock_result)
 
         mock_compressor = AsyncMock()
         mock_compressor.compress = AsyncMock(return_value="Summary.")
 
-        with patch("agora.hybrid.bridge._local_agent", mock_agent), \
+        with patch("agora.hybrid.bridge.execute_tool_task", mock_execute), \
              patch("agora.hybrid.bridge._compressor", mock_compressor), \
              patch("agora.hybrid.bridge._provider", MagicMock()):
 
@@ -277,7 +271,7 @@ class TestHybridStatus:
     async def test_hybrid_status_uninitialized(self):
         """Status before init shows 'not initialized'."""
         with patch("agora.hybrid.bridge._provider", None), \
-             patch("agora.hybrid.bridge._local_agent", None):
+             patch("agora.hybrid.bridge._compressor", None):
 
             output = await hybrid_status()
 
@@ -301,7 +295,7 @@ class TestHybridStatus:
         ]
 
         with patch("agora.hybrid.bridge._provider", mock_provider), \
-             patch("agora.hybrid.bridge._local_agent", MagicMock()), \
+             patch("agora.hybrid.bridge._compressor", MagicMock()), \
              patch("agora.hybrid.bridge._mcp_manager", mock_mcp):
 
             output = await hybrid_status()

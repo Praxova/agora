@@ -288,12 +288,13 @@ class Orchestrator:
     async def _create_hybrid_runtime(self, config) -> Any:
         """Create a hybrid runtime for local tool execution.
 
-        Hybrid agents use a LocalToolAgent backed by Ollama for executing
-        MCP tool tasks locally, avoiding cloud GPU consumption for I/O-bound
-        tool operations.
+        Hybrid agents use a HybridRuntime (UG-1, extends AgentRuntime) backed by
+        Ollama for now (UG-2 swaps to openai_compatible/llama-server). It is
+        dual-mode: conversational (inherited — the R6 fallback path) plus an added
+        execute_task for the delegate_tools batch loop.
         """
         # Lazy imports to avoid hard dependency on hybrid module
-        from agora.hybrid.local_agent import LocalToolAgent
+        from agora.hybrid.local_agent import HybridRuntime
         from agora.providers.ollama_provider import OllamaProvider
         from agora.providers.base import ProviderConfig
         from agora.core.config import (
@@ -326,10 +327,18 @@ class Orchestrator:
             await mcp_manager.start()
             self._mcp_managers[config.agent_id] = mcp_manager
 
-        agent = LocalToolAgent(
-            provider=provider,
+        agent = HybridRuntime(
+            agent_config=config,
+            db=self.db,
+            registry=self.registry,
+            bus=self.bus,
+            provider=provider,                 # Ollama for now → openai_compatible in UG-2
             mcp_manager=mcp_manager,
             max_tool_rounds=config.max_tool_rounds,
+            workspace=self.workspace,
+            usage_tracker=self.usage_tracker,
+            attachment_manager=self.attachment_manager,
+            executions=self.executions,
         )
 
         self._runtimes[config.agent_id] = agent

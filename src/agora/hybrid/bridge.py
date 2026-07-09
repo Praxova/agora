@@ -3,7 +3,8 @@
 Connects to Claude Desktop (or any MCP client) via stdio transport.
 When the cloud LLM calls delegate_tools, this server:
 1. Creates a TaskRequest from the parameters
-2. Dispatches to LocalToolAgent (Ollama + MCP tools)
+2. Runs the shared execute_tool_task loop (Ollama + MCP tools) — no runtime object;
+   the bridge is a standalone process with no db/registry/bus (UG-1)
 3. Compresses the result
 4. Returns the compressed summary as the tool_result
 
@@ -37,7 +38,7 @@ from mcp.server.fastmcp import FastMCP
 from agora.core.config import PROJECT_ROOT
 from agora.core.models import MCPServerConfig
 from agora.hybrid.compressor import ResultCompressor
-from agora.hybrid.local_agent import LocalToolAgent
+from agora.hybrid.executor import execute_tool_task
 from agora.hybrid.models import OutputFormat, TaskRequest, TaskStatus
 from agora.providers.base import ProviderConfig
 from agora.providers.ollama_provider import OllamaProvider
@@ -63,8 +64,8 @@ mcp = FastMCP(
 
 _provider: OllamaProvider | None = None
 _mcp_manager: Any = None  # MCPManager (avoid import cycle at module level)
-_local_agent: LocalToolAgent | None = None
 _compressor: ResultCompressor | None = None
+_max_tool_rounds: int = 50
 
 
 def _load_config() -> dict[str, Any]:
@@ -106,9 +107,9 @@ async def _ensure_initialized() -> None:
     Called before each delegate_tools invocation. Only runs once —
     subsequent calls are no-ops.
     """
-    global _provider, _mcp_manager, _local_agent, _compressor
+    global _provider, _mcp_manager, _compressor, _max_tool_rounds
 
-    if _local_agent is not None:
+    if _compressor is not None:
         return
 
     from agora.mcp.manager import MCPManager
@@ -136,12 +137,8 @@ async def _ensure_initialized() -> None:
     )
     await _mcp_manager.start()
 
-    # 4. Create local agent and compressor
-    _local_agent = LocalToolAgent(
-        provider=_provider,
-        mcp_manager=_mcp_manager,
-        max_tool_rounds=config.get("max_tools", 50),
-    )
+    # 4. Batch config + compressor (the batch loop is the shared execute_tool_task)
+    _max_tool_rounds = config.get("max_tools", 50)
     _compressor = ResultCompressor(
         provider=_provider,
         token_budget=config.get("token_budget", 2000),
@@ -186,6 +183,8 @@ async def delegate_tools(
         Aggregated results from local tool execution.
     """
     await _ensure_initialized()
+    # After init these are always set (the guard above returns early otherwise).
+    assert _provider is not None and _compressor is not None
 
     # Validate output_format
     try:
@@ -209,8 +208,8 @@ async def delegate_tools(
         request.task_id, max_tools, fmt.value,
     )
 
-    # Execute locally
-    result = await _local_agent.execute_task(request)
+    # Execute locally — the shared batch loop (no runtime object; bridge has no db/bus)
+    result = await execute_tool_task(_provider, _mcp_manager, request, _max_tool_rounds)
 
     # Compress results
     result.compressed_output = await _compressor.compress(request, result)
@@ -237,7 +236,7 @@ async def hybrid_status() -> str:
     Returns information about the local model, connected MCP servers,
     and whether the bridge has been initialized.
     """
-    if _provider is None or _local_agent is None:
+    if _provider is None or _compressor is None:
         return json.dumps({
             "initialized": False,
             "message": "Bridge not yet initialized. Will initialize on first delegate_tools call.",

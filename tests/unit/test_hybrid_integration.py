@@ -1,14 +1,14 @@
 """Integration tests for hybrid execution wiring into Agora core.
 
 Tests verify orchestrator recognizes runtime_type="hybrid", creates
-LocalToolAgent, and that config settings are properly defined.
+HybridRuntime, and that config settings are properly defined.
 Uses mocks — no real Ollama or MCP servers needed.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
@@ -21,7 +21,9 @@ from agora.core.config import (
     HYBRID_TASK_TIMEOUT,
 )
 from agora.core.models import AgentConfig, ProviderConfigModel
-from agora.hybrid.local_agent import LocalToolAgent
+from agora.core.runtime import AgentRuntime
+from agora.hybrid.local_agent import HybridRuntime
+from agora.hybrid.models import TaskRequest, TaskResult, TaskStatus
 
 
 # ---------------------------------------------------------------------------
@@ -74,7 +76,7 @@ def _make_hybrid_config(
 class TestOrchestratorHybrid:
     @pytest.mark.asyncio
     async def test_orchestrator_creates_hybrid_runtime(self):
-        """Register an agent with runtime_type='hybrid', verify LocalToolAgent created."""
+        """Register an agent with runtime_type='hybrid', verify HybridRuntime created."""
         config = _make_hybrid_config()
 
         # Mock the Ollama provider
@@ -117,10 +119,10 @@ class TestOrchestratorHybrid:
 
             runtime = await orch.get_runtime("test-hybrid")
 
-            # Verify we got a LocalToolAgent
-            assert isinstance(runtime, LocalToolAgent)
+            # Verify we got a HybridRuntime (AgentRuntime subclass)
+            assert isinstance(runtime, HybridRuntime)
             assert runtime.provider is mock_provider_instance
-            assert runtime.mcp is mock_mcp_instance
+            assert runtime.mcp_manager is mock_mcp_instance  # base-class field name
 
             # Verify provider was connected
             mock_provider_instance.connect.assert_called_once()
@@ -310,3 +312,57 @@ class TestConfigHybridSettings:
         assert paths.hybrid_max_tool_calls == HYBRID_MAX_TOOL_CALLS
         assert paths.hybrid_compression_token_budget == HYBRID_COMPRESSION_TOKEN_BUDGET
         assert paths.hybrid_task_timeout == HYBRID_TASK_TIMEOUT
+
+
+# ---------------------------------------------------------------------------
+# HybridRuntime dual-mode (UG-1): execute_task batch + inherited conversation
+# ---------------------------------------------------------------------------
+
+
+class TestHybridRuntimeDualMode:
+    def _runtime(self, mcp_manager=None) -> HybridRuntime:
+        provider = MagicMock()
+        provider.client = None
+        return HybridRuntime(
+            agent_config=_make_hybrid_config(),
+            db=MagicMock(),
+            registry=MagicMock(),
+            bus=MagicMock(),
+            provider=provider,
+            mcp_manager=mcp_manager if mcp_manager is not None else MagicMock(),
+            max_tool_rounds=7,
+        )
+
+    @pytest.mark.asyncio
+    async def test_execute_task_delegates_to_shared_executor(self):
+        """execute_task runs the batch loop via the shared execute_tool_task,
+        passing this runtime's own provider + mcp_manager + round cap."""
+        rt = self._runtime()
+        mock_result = TaskResult(task_id="x", status=TaskStatus.COMPLETED)
+        with patch(
+            "agora.hybrid.local_agent.execute_tool_task",
+            AsyncMock(return_value=mock_result),
+        ) as m:
+            result = await rt.execute_task(TaskRequest(task="do it", task_id="x"))
+        assert result is mock_result
+        m.assert_called_once_with(rt.provider, rt.mcp_manager, ANY, 7)
+
+    @pytest.mark.asyncio
+    async def test_execute_task_without_mcp_manager_fails_cleanly(self):
+        """No MCP manager → a FAILED TaskResult, not a crash."""
+        rt = self._runtime()
+        rt.mcp_manager = None
+        result = await rt.execute_task(TaskRequest(task="x", task_id="y"))
+        assert result.status == TaskStatus.FAILED
+        assert "MCP manager" in result.error
+
+    def test_conversation_is_inherited_not_stubbed(self):
+        """The old LocalToolAgent stubs are gone: conversation now comes REAL from
+        AgentRuntime (streaming, history, clear) — not the '[]' / info-message stubs."""
+        assert HybridRuntime.send_message_streaming is AgentRuntime.send_message_streaming
+        assert HybridRuntime.load_history is AgentRuntime.load_history
+        assert HybridRuntime.clear_history is AgentRuntime.clear_history
+        # on_tool_call is a real assignable attribute (ChatWidget sets it), not a stub method
+        rt = self._runtime()
+        assert rt.on_tool_call is None
+        assert not hasattr(HybridRuntime, "set_on_tool_call")   # stub removed
