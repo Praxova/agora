@@ -150,6 +150,18 @@ uv run agora voice-shim --host 0.0.0.0 --port 8002
 
 > Sanity: the shim's auth validator runs *before* uvicorn boots — if the API key env isn't set, it exits immediately with a clear message. That's expected, not a crash.
 
+### R6 hybrid-fallback chain — what must be up (UG-4)
+
+Kerux's binding falls back through a chain when the bound agent goes away: **bound target → `tool-proxy` (the local 30B-A3B hybrid) → honest-unbound**. UG-4 set `KERUX_HYBRID_AGENT=tool-proxy` (kerux `.env`), so the `tool-proxy` rung is now live. For that rung to actually *answer* (rather than degrade past it), three things must be up when Kerux escalates:
+
+1. **Agora voice-shim** (`:8002`, Step 5) — resolves `tool-proxy` → `get_runtime` → `HybridRuntime`. It already advertises `tool-proxy` on `/v1/models` (YAML-loaded), so Kerux's startup validation accepts it as a fallback target.
+2. **`agora-hybrid-llm`** (`:8081`, Step 1b — Docker auto-start) — the 30B-A3B the HybridRuntime's `openai_compatible` provider connects to.
+3. **Kerux** (`:8004`, Step 4) with `KERUX_UPSTREAM_URL` → `:8002`.
+
+First escalation to `tool-proxy` spins up its MCP subprocesses + connects the provider (a few seconds cold; cached after). **Graceful degradation:** if the shim or hybrid-llm is down, the chain doesn't error — it simply continues to **honest-unbound** (announced by voice), never a silent stall.
+
+> Caveat (until U-I): `tool-proxy` is a *tool* agent. Conversational fallback answers work now (the 30B-A3B answers directly; U-A's `display_text` safety-net covers untagged output). If the model calls an MCP tool mid-escalation, the tool-round gap U-I addresses can surface — acceptable, since a fallback brain answering a stranded user is overwhelmingly the conversational case.
+
 ---
 
 ## Step 6 — Agora app / GUI
