@@ -40,8 +40,7 @@ from agora.core.models import MCPServerConfig
 from agora.hybrid.compressor import ResultCompressor
 from agora.hybrid.executor import execute_tool_task
 from agora.hybrid.models import OutputFormat, TaskRequest, TaskStatus
-from agora.providers.base import ProviderConfig
-from agora.providers.ollama_provider import OllamaProvider
+from agora.providers.base import LLMProvider, ProviderConfig
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +52,7 @@ mcp = FastMCP(
     "agora-hybrid",
     instructions=(
         "Hybrid cloud/local tool execution bridge. Use delegate_tools to "
-        "offload multi-step MCP tool tasks to a local Ollama-backed agent. "
+        "offload multi-step MCP tool tasks to a local llama-server-backed agent. "
         "Results are aggregated and compressed into a single response."
     ),
 )
@@ -62,7 +61,7 @@ mcp = FastMCP(
 # Lazy-initialized global state
 # ---------------------------------------------------------------------------
 
-_provider: OllamaProvider | None = None
+_provider: LLMProvider | None = None
 _mcp_manager: Any = None  # MCPManager (avoid import cycle at module level)
 _compressor: ResultCompressor | None = None
 _max_tool_rounds: int = 50
@@ -117,13 +116,20 @@ async def _ensure_initialized() -> None:
     # 1. Load config
     config = _load_config()
 
-    # 2. Create and connect Ollama provider
-    _provider = OllamaProvider(ProviderConfig(
-        provider_type="ollama",
-        model=config.get("model", "qwen2.5:32b"),
-        endpoint=config.get("endpoint", "http://localhost:11434"),
+    # 2. Create and connect the provider via the factory (UG-5: mirrors
+    #    orchestrator._create_hybrid_runtime). Defaults keep the pre-UG-5 Ollama
+    #    behaviour if config/hybrid.yaml omits `type`; the shipped config now
+    #    selects openai_compatible → the shared llama-server (:8081).
+    from agora.providers import create_provider
+
+    _provider = create_provider(ProviderConfig(
+        provider_type=config.get("type", "ollama"),
+        model=config["model"],
+        endpoint=config.get("endpoint", ""),
+        api_key_env=config.get("api_key_env", ""),
         max_tokens=config.get("max_tokens", 8192),
         temperature=config.get("temperature", 0.1),
+        extra=config.get("extra", {}),
     ))
     await _provider.connect()
 

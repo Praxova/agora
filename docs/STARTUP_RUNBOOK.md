@@ -78,6 +78,13 @@ docker compose -f docker-compose.hybrid.yml up -d
 > container reads "health: starting" for up to ~3 min before it flips to "healthy".
 > That's the model warming up, not a hang.
 
+> **Ollama is no longer used by the hybrid (UG-5).** Both hybrid consumers — the
+> `tool-proxy` agent (UG-2) and the FastMCP `delegate_tools` bridge (`config/hybrid.yaml`,
+> UG-5) — now run on this shared llama-server (`:8081`), so the hybrid holds **one**
+> model, not two (ruling H1). The `ollama.service` systemd unit can be stopped/disabled
+> if nothing else on the box needs it (operator's call): `sudo systemctl disable --now ollama`.
+> Leave it alone if other tools depend on `:11434`.
+
 ---
 
 ## Step 2 — Whisper PTT (OPTIONAL — skip for normal use)

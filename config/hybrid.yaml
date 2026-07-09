@@ -1,12 +1,23 @@
 # Hybrid Bridge Configuration
-# Controls the local tool execution agent
-
-model: "qwen2.5:32b"
-endpoint: "http://localhost:11434"
+# Controls the local tool execution agent (delegate_tools).
+#
+# UG-5: runs on the SHARED llama-server (agora-hybrid-llm, :8081) via the
+# openai_compatible provider — the SAME model tool-proxy uses — so the hybrid
+# holds ONE model, not two (ruling H1). The thinking-off recipe mirrors
+# config/agents/tool-proxy.yaml; --jinja on the server makes it effective.
+type: openai_compatible
+model: qwen3-coder-30b-a3b
+endpoint: http://localhost:8081/v1
+api_key_env: AGORA_HYBRID_API_KEY      # optional (no-auth); empty ⇒ no header (UG-2)
 max_tokens: 8192
 temperature: 0.1
 token_budget: 2000
 task_timeout: 300  # seconds
+
+extra:
+  chat_template_kwargs: {enable_thinking: false}
+  reasoning_format: none
+  stop: ["<|im_end|>"]
 
 # MCP servers available to the local agent
 # These are the same servers cloud agents currently use individually
