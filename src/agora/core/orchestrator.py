@@ -295,26 +295,24 @@ class Orchestrator:
         """
         # Lazy imports to avoid hard dependency on hybrid module
         from agora.hybrid.local_agent import HybridRuntime
+        from agora.providers import create_provider
         from agora.providers.ollama_provider import OllamaProvider
         from agora.providers.base import ProviderConfig
-        from agora.core.config import (
-            HYBRID_OLLAMA_MODEL, HYBRID_OLLAMA_ENDPOINT,
-            HYBRID_COMPRESSION_TOKEN_BUDGET,
-        )
+        from agora.core.config import HYBRID_OLLAMA_MODEL, HYBRID_OLLAMA_ENDPOINT
 
-        # Use agent's provider config if specified, else fall back to defaults
-        if config.provider and config.provider.type == "ollama":
-            pconfig = config.get_provider_config()
+        # UG-2/H3: build from the agent's provider block via the factory, so a hybrid
+        # can run on openai_compatible/llama-server (thinking-off via `extra`), not
+        # just Ollama. Fall back to the legacy Ollama default only when no block is set.
+        if config.provider:
+            provider = create_provider(config.get_provider_config())
         else:
-            pconfig = ProviderConfig(
+            provider = OllamaProvider(ProviderConfig(
                 provider_type="ollama",
                 model=HYBRID_OLLAMA_MODEL,
                 endpoint=HYBRID_OLLAMA_ENDPOINT,
                 max_tokens=config.max_tokens,
                 temperature=0.1,
-            )
-
-        provider = OllamaProvider(pconfig)
+            ))
         await provider.connect()
 
         # Start MCP servers
@@ -332,7 +330,7 @@ class Orchestrator:
             db=self.db,
             registry=self.registry,
             bus=self.bus,
-            provider=provider,                 # Ollama for now → openai_compatible in UG-2
+            provider=provider,                 # openai_compatible/llama-server or Ollama fallback
             mcp_manager=mcp_manager,
             max_tool_rounds=config.max_tool_rounds,
             workspace=self.workspace,
@@ -344,7 +342,7 @@ class Orchestrator:
         self._runtimes[config.agent_id] = agent
         logger.info(
             "Created hybrid runtime for %s (model=%s, mcp_servers=%d)",
-            config.agent_id, pconfig.model,
+            config.agent_id, provider.config.model,
             len(config.mcp_servers),
         )
         return agent

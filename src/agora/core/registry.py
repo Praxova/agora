@@ -53,8 +53,8 @@ class AgentRegistry:
         await self.db.execute(
             """INSERT INTO agents
                (agent_id, name, description, capabilities, artifacts,
-                system_prompt, model, max_tokens, mcp_servers, updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+                system_prompt, model, max_tokens, mcp_servers, provider, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
                ON CONFLICT (agent_id) DO UPDATE SET
                 name = EXCLUDED.name,
                 description = EXCLUDED.description,
@@ -64,6 +64,7 @@ class AgentRegistry:
                 model = EXCLUDED.model,
                 max_tokens = EXCLUDED.max_tokens,
                 mcp_servers = EXCLUDED.mcp_servers,
+                provider = EXCLUDED.provider,
                 updated_at = NOW()""",
             config.agent_id,
             config.name,
@@ -74,6 +75,7 @@ class AgentRegistry:
             config.model,
             config.max_tokens,
             json.dumps([s.model_dump() for s in config.mcp_servers]),
+            json.dumps(config.provider.model_dump()) if config.provider else None,
         )
 
     def get(self, agent_id: str) -> AgentConfig | None:

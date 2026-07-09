@@ -36,10 +36,18 @@ SCHEMA_SQL = [
         model           TEXT NOT NULL DEFAULT 'claude-sonnet-4-6',
         max_tokens      INTEGER NOT NULL DEFAULT 4096,
         mcp_servers     TEXT NOT NULL DEFAULT '[]',
+        provider        TEXT,
         status          TEXT NOT NULL DEFAULT 'idle',
         created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
+    """,
+
+    # --- UG-2/H6a: provider block (JSON as TEXT, like capabilities/mcp_servers).
+    # Idempotent migration for the long-lived DB; the CREATE TABLE above already
+    # carries it for fresh installs. ---
+    """
+    ALTER TABLE agents ADD COLUMN IF NOT EXISTS provider TEXT
     """,
 
     # --- Inter-agent message bus ---

@@ -96,9 +96,9 @@ class TestOrchestratorHybrid:
         ]
 
         with patch(
-            "agora.providers.ollama_provider.OllamaProvider",
+            "agora.providers.create_provider",
             return_value=mock_provider_instance,
-        ) as mock_ollama_cls, \
+        ) as mock_create, \
              patch(
             "agora.core.orchestrator.MCPManager",
             return_value=mock_mcp_instance,
@@ -124,6 +124,10 @@ class TestOrchestratorHybrid:
             assert runtime.provider is mock_provider_instance
             assert runtime.mcp_manager is mock_mcp_instance  # base-class field name
 
+            # Verify the runtime was built through the create_provider factory
+            # (Part 2: no longer a hardcoded OllamaProvider)
+            mock_create.assert_called_once()
+
             # Verify provider was connected
             mock_provider_instance.connect.assert_called_once()
 
@@ -147,7 +151,7 @@ class TestOrchestratorHybrid:
         mock_mcp_instance.is_started = True
 
         with patch(
-            "agora.providers.ollama_provider.OllamaProvider",
+            "agora.providers.create_provider",
             return_value=mock_provider_instance,
         ), \
              patch(
@@ -194,9 +198,9 @@ class TestOrchestratorHybrid:
         mock_mcp_instance.is_started = True
 
         with patch(
-            "agora.providers.ollama_provider.OllamaProvider",
+            "agora.providers.create_provider",
             return_value=mock_provider_instance,
-        ) as mock_ollama_cls, \
+        ) as mock_create, \
              patch(
             "agora.core.orchestrator.MCPManager",
             return_value=mock_mcp_instance,
@@ -217,7 +221,7 @@ class TestOrchestratorHybrid:
             await orch.get_runtime("test-hybrid")
 
             # Verify OllamaProvider was called with agent's config
-            call_args = mock_ollama_cls.call_args[0][0]
+            call_args = mock_create.call_args[0][0]
             assert call_args.model == "qwen2.5:32b"
             assert call_args.endpoint == "http://localhost:11434"
 
@@ -284,7 +288,7 @@ class TestHybridAgentYAML:
         assert config.model == "qwen2.5:32b"
         assert "local tool execution" in config.capabilities
         assert config.provider is not None
-        assert config.provider.type == "ollama"
+        assert config.provider.type == "openai_compatible"
         assert config.max_tool_rounds == 50
         assert len(config.mcp_servers) >= 1
 

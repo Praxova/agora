@@ -1,10 +1,12 @@
 """Tests for the Agent Registry."""
 
 
+import json
+
 import pytest
 import yaml
 
-from agora.core.models import AgentConfig
+from agora.core.models import AgentConfig, ProviderConfigModel
 from agora.core.registry import AgentRegistry
 
 
@@ -84,6 +86,57 @@ class TestAgentRegistry:
 
     async def test_list_empty(self, registry):
         assert registry.list_agents() == []
+
+    async def test_register_persists_provider(self, registry, db):
+        """UG-2 Part 3b: register() persists the provider block to the agents table."""
+        config = AgentConfig(
+            agent_id="hy-agent", name="Hybrid", description="hybrid agent",
+            capabilities=["testing"], system_prompt="You are hybrid.",
+            provider=ProviderConfigModel(
+                type="openai_compatible",
+                model="qwen3-coder-30b-a3b",
+                endpoint="http://localhost:8081/v1",
+            ),
+        )
+        await registry.register(config)
+
+        stored = await db.fetchval(
+            "SELECT provider FROM agents WHERE agent_id = $1", "hy-agent"
+        )
+        assert stored is not None
+        decoded = json.loads(stored)
+        assert decoded["type"] == "openai_compatible"
+        assert decoded["model"] == "qwen3-coder-30b-a3b"
+
+    async def test_register_reupsert_updates_provider(self, registry, db):
+        """Re-registering with a changed provider upserts the new block."""
+        base = dict(
+            agent_id="hy-agent", name="Hybrid", description="hybrid agent",
+            capabilities=["testing"], system_prompt="You are hybrid.",
+        )
+        await registry.register(AgentConfig(
+            **base,
+            provider=ProviderConfigModel(type="ollama", model="qwen2.5:32b"),
+        ))
+        await registry.register(AgentConfig(
+            **base,
+            provider=ProviderConfigModel(type="openai_compatible", model="new-model"),
+        ))
+
+        stored = await db.fetchval(
+            "SELECT provider FROM agents WHERE agent_id = $1", "hy-agent"
+        )
+        decoded = json.loads(stored)
+        assert decoded["type"] == "openai_compatible"
+        assert decoded["model"] == "new-model"
+
+    async def test_register_provider_less_stores_null(self, registry, db, sample_config):
+        """A provider-less agent stores NULL in the provider column."""
+        await registry.register(sample_config)
+        stored = await db.fetchval(
+            "SELECT provider FROM agents WHERE agent_id = $1", "test-agent"
+        )
+        assert stored is None
 
 
 class TestCapabilityMatching:

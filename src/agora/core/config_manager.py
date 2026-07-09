@@ -86,6 +86,12 @@ def _config_to_yaml_dict(config: AgentConfig) -> dict[str, Any]:
         data["working_directory"] = config.working_directory
     if config.venv_path:
         data["venv_path"] = config.venv_path
+    # UG-2/H6a: serialise the provider block so a load→save round-trip (agent
+    # editor / save_and_reload / create_agent) does NOT silently drop it — else a
+    # hybrid's llama-server binding vanishes on the next save (the flakiness U-H's
+    # fallback rung must not have). Round-trip via model_dump(), like `voice`.
+    if config.provider is not None:
+        data["provider"] = config.provider.model_dump()
 
     data["system_prompt"] = config.system_prompt
 

@@ -6,7 +6,7 @@ import pytest
 import yaml
 
 from agora.core.config_manager import ConfigManager, _config_to_yaml_dict, _ordered_dump
-from agora.core.models import AgentConfig, MCPServerConfig
+from agora.core.models import AgentConfig, MCPServerConfig, ProviderConfigModel
 from agora.core.registry import AgentRegistry
 
 
@@ -98,6 +98,45 @@ class TestYamlHelpers:
         assert restored.capabilities == sample_config.capabilities
         assert restored.max_tokens == sample_config.max_tokens
         assert len(restored.mcp_servers) == len(sample_config.mcp_servers)
+
+    def test_round_trip_preserves_provider(self):
+        """UG-2 Part 3a: a provider block survives Config → YAML → Config.
+
+        Direct regression on the data-loss bug: before the fix,
+        ``_config_to_yaml_dict`` silently dropped the ``provider:`` block, so
+        editing/saving a hybrid agent stripped its provider on the next reload.
+        """
+        config = AgentConfig(
+            agent_id="tool-proxy", name="Tool Proxy", description="Hybrid tool agent",
+            capabilities=["x"], system_prompt="prompt",
+            provider=ProviderConfigModel(
+                type="openai_compatible",
+                model="qwen3-coder-30b-a3b",
+                endpoint="http://localhost:8081/v1",
+                api_key_env="AGORA_HYBRID_API_KEY",
+                max_tokens=2048,
+                temperature=0.3,
+                extra={
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "reasoning_format": "none",
+                    "stop": ["<|im_end|>"],
+                },
+            ),
+        )
+        data = _config_to_yaml_dict(config)
+        assert "provider" in data  # not dropped
+
+        restored = AgentConfig(**yaml.safe_load(_ordered_dump(data)))
+        assert restored.provider is not None
+        assert restored.provider.type == "openai_compatible"
+        assert restored.provider.model == "qwen3-coder-30b-a3b"
+        assert restored.provider.endpoint == "http://localhost:8081/v1"
+        assert restored.provider.extra["chat_template_kwargs"] == {"enable_thinking": False}
+        assert restored.provider.extra["stop"] == ["<|im_end|>"]
+
+    def test_provider_less_config_omits_provider_key(self, sample_config):
+        """A provider-less agent serialises WITHOUT a provider key (no null noise)."""
+        assert "provider" not in _config_to_yaml_dict(sample_config)
 
 
 # ── Load ────────────────────────────────────────────────────────────

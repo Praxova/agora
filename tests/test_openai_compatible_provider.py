@@ -1,8 +1,15 @@
-"""Tests for the OpenAI-compatible provider implementation."""
+"""Tests for the OpenAI-compatible provider implementation.
+
+The provider drives a SYNC httpx.Client from a background thread (QtAsyncio can't
+open sockets under the GUI loop — see the module docstring), so these tests mock a
+sync client: stream() returns a context manager whose iter_lines() yields SSE lines,
+get() is a plain call, close() releases it.
+"""
 
 from __future__ import annotations
 
 import os
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -10,12 +17,63 @@ import pytest
 
 from agora.providers.base import (
     ProviderConfig,
-    StreamEvent,
     StreamEventType,
     ToolDefinition,
-    TokenUsage,
 )
 from agora.providers.openai_compatible import OpenAICompatibleProvider
+
+
+# ---------------------------------------------------------------------------
+# Fakes for the sync httpx.Client the provider uses in its streaming thread
+# ---------------------------------------------------------------------------
+
+
+class _FakeStreamResponse:
+    """A sync stream context manager returning canned SSE lines."""
+
+    def __init__(self, lines: list[str], *, is_error: bool = False,
+                 status_code: int = 200, text: str = "") -> None:
+        self._lines = list(lines)
+        self.is_error = is_error
+        self.status_code = status_code
+        self.text = text
+
+    def __enter__(self) -> _FakeStreamResponse:
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        return False
+
+    def iter_lines(self) -> Any:
+        return iter(self._lines)
+
+    def read(self) -> None:
+        return None
+
+
+class _FakeSyncClient:
+    """Stand-in for the provider's sync httpx.Client (SSE via iter_lines in a thread)."""
+
+    def __init__(self, *, lines: list[str] | None = None, get_status: int = 200,
+                 stream_error: tuple[int, str] | None = None) -> None:
+        self._lines = lines or []
+        self._get_status = get_status
+        self._stream_error = stream_error
+        self.closed = False
+        self.last_json: Any = None
+
+    def stream(self, method: str, url: str, json: Any = None) -> _FakeStreamResponse:
+        self.last_json = json
+        if self._stream_error is not None:
+            sc, txt = self._stream_error
+            return _FakeStreamResponse([], is_error=True, status_code=sc, text=txt)
+        return _FakeStreamResponse(self._lines)
+
+    def get(self, url: str) -> Any:
+        return Mock(status_code=self._get_status)
+
+    def close(self) -> None:
+        self.closed = True
 
 
 @pytest.fixture
@@ -49,22 +107,27 @@ class TestOpenAICompatibleProviderInit:
         assert provider.model_name == "gpt-4"
 
     async def test_connect_with_api_key(self, provider):
-        """Test connecting with API key in environment."""
+        """Connecting with an API key sends the Authorization header."""
         with patch.dict(os.environ, {"TEST_OPENAI_KEY": "test-api-key"}):
-            with patch("httpx.AsyncClient") as mock_client_class:
+            with patch("httpx.Client") as mock_client_class:
                 await provider.connect()
 
-                mock_client_class.assert_called_once()
-                call_kwargs = mock_client_class.call_args.kwargs
-                assert call_kwargs["base_url"] == "https://api.openai.com/v1"
-                assert call_kwargs["headers"]["Authorization"] == "Bearer test-api-key"
-                assert provider.api_key == "test-api-key"
+        mock_client_class.assert_called_once()
+        call_kwargs = mock_client_class.call_args.kwargs
+        assert call_kwargs["base_url"] == "https://api.openai.com/v1"
+        assert call_kwargs["headers"]["Authorization"] == "Bearer test-api-key"
+        assert provider.api_key == "test-api-key"
 
-    async def test_connect_without_api_key(self, provider):
-        """Test connecting without API key raises error."""
+    async def test_connect_without_api_key_sends_no_auth(self, provider):
+        """UG-2: an empty key skips the Authorization header and does NOT raise —
+        local llama-server runs without --api-key."""
         with patch.dict(os.environ, {}, clear=True):
-            with pytest.raises(ValueError, match="API key not found"):
-                await provider.connect()
+            with patch("httpx.Client") as mock_client_class:
+                await provider.connect()   # must not raise
+
+        call_kwargs = mock_client_class.call_args.kwargs
+        assert call_kwargs["headers"] == {}          # no Authorization header
+        assert provider.api_key == ""
 
     async def test_connect_default_env_var(self):
         """Test connect uses OPENAI_API_KEY by default."""
@@ -76,21 +139,20 @@ class TestOpenAICompatibleProviderInit:
         provider = OpenAICompatibleProvider(config)
 
         with patch.dict(os.environ, {"OPENAI_API_KEY": "default-key"}):
-            with patch("httpx.AsyncClient") as mock_client_class:
+            with patch("httpx.Client") as mock_client_class:
                 await provider.connect()
 
-                call_kwargs = mock_client_class.call_args.kwargs
-                assert call_kwargs["headers"]["Authorization"] == "Bearer default-key"
+        call_kwargs = mock_client_class.call_args.kwargs
+        assert call_kwargs["headers"]["Authorization"] == "Bearer default-key"
 
     async def test_disconnect(self, provider):
-        """Test disconnecting releases the client."""
-        mock_client = Mock(spec=httpx.AsyncClient)
-        mock_client.aclose = AsyncMock()
+        """Test disconnecting releases the (sync) client."""
+        mock_client = Mock()
         provider.client = mock_client
 
         await provider.disconnect()
 
-        mock_client.aclose.assert_called_once()
+        mock_client.close.assert_called_once()
         assert provider.client is None
 
 
@@ -110,11 +172,9 @@ class TestOpenAICompatibleProviderHealthCheck:
     """Test provider health checking."""
 
     async def test_health_check_success(self, provider):
-        """Test health check with successful API call."""
-        mock_client = Mock(spec=httpx.AsyncClient)
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_client.get = AsyncMock(return_value=mock_response)
+        """Test health check with successful API call (sync GET in a thread)."""
+        mock_client = Mock()
+        mock_client.get = Mock(return_value=Mock(status_code=200))
         provider.client = mock_client
 
         result = await provider.health_check()
@@ -124,8 +184,8 @@ class TestOpenAICompatibleProviderHealthCheck:
 
     async def test_health_check_failure(self, provider):
         """Test health check with failed API call."""
-        mock_client = Mock(spec=httpx.AsyncClient)
-        mock_client.get = AsyncMock(side_effect=httpx.HTTPError("Connection failed"))
+        mock_client = Mock()
+        mock_client.get = Mock(side_effect=httpx.HTTPError("Connection failed"))
         provider.client = mock_client
 
         result = await provider.health_check()
@@ -238,30 +298,15 @@ class TestSendMessageBlocking:
 
     async def test_send_message_blocking_text_only(self, provider):
         """Test blocking send with text-only response."""
-        mock_response = Mock()
-        mock_response.raise_for_status = Mock()
+        provider.client = _FakeSyncClient(lines=[
+            'data: {"choices": [{"delta": {"content": "Hello"}}]}',
+            'data: {"choices": [{"delta": {"content": " world"}}]}',
+            'data: {"choices": [{"delta": {}}], "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}}',
+            "data: [DONE]",
+        ])
 
-        async def mock_aiter_lines():
-            yield "data: " + '{"choices": [{"delta": {"content": "Hello"}}]}'
-            yield "data: " + '{"choices": [{"delta": {"content": " world"}}]}'
-            yield (
-                "data: "
-                + '{"choices": [{"delta": {}}], "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}}'
-            )
-            yield "data: [DONE]"
-
-        mock_response.aiter_lines = mock_aiter_lines
-
-        mock_client = Mock(spec=httpx.AsyncClient)
-        mock_stream_cm = Mock()
-        mock_stream_cm.__aenter__ = AsyncMock(return_value=mock_response)
-        mock_stream_cm.__aexit__ = AsyncMock(return_value=None)
-        mock_client.stream = Mock(return_value=mock_stream_cm)
-        provider.client = mock_client
-
-        messages = [{"role": "user", "content": "Hi"}]
         text, tool_events, usage = await provider.send_message_blocking(
-            messages, "System prompt"
+            [{"role": "user", "content": "Hi"}], "System prompt"
         )
 
         assert text == "Hello world"
@@ -272,41 +317,14 @@ class TestSendMessageBlocking:
 
     async def test_send_message_blocking_with_tool_calls(self, provider):
         """Test blocking send with incremental tool calls."""
-        mock_response = Mock()
-        mock_response.raise_for_status = Mock()
-
-        async def mock_aiter_lines():
-            # Text first
-            yield "data: " + '{"choices": [{"delta": {"content": "Let me check"}}]}'
-            # Tool call starts (id and name)
-            yield (
-                "data: "
-                + '{"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_123", "function": {"name": "get_weather", "arguments": ""}}]}}]}'
-            )
-            # Tool arguments streamed incrementally
-            yield (
-                "data: "
-                + '{"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\\"location\\":"}}]}}]}'
-            )
-            yield (
-                "data: "
-                + '{"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": " \\"SF\\"}"}}]}}]}'
-            )
-            # Usage
-            yield (
-                "data: "
-                + '{"choices": [{"delta": {}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}'
-            )
-            yield "data: [DONE]"
-
-        mock_response.aiter_lines = mock_aiter_lines
-
-        mock_client = Mock(spec=httpx.AsyncClient)
-        mock_stream_cm = Mock()
-        mock_stream_cm.__aenter__ = AsyncMock(return_value=mock_response)
-        mock_stream_cm.__aexit__ = AsyncMock(return_value=None)
-        mock_client.stream = Mock(return_value=mock_stream_cm)
-        provider.client = mock_client
+        provider.client = _FakeSyncClient(lines=[
+            'data: {"choices": [{"delta": {"content": "Let me check"}}]}',
+            'data: {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_123", "function": {"name": "get_weather", "arguments": ""}}]}}]}',
+            'data: {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\\"location\\":"}}]}}]}',
+            'data: {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": " \\"SF\\"}"}}]}}]}',
+            'data: {"choices": [{"delta": {}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}',
+            "data: [DONE]",
+        ])
 
         tools = [
             ToolDefinition(
@@ -331,25 +349,10 @@ class TestSendMessageBlocking:
 
     async def test_send_message_blocking_malformed_tool_arguments(self, provider):
         """Test that malformed tool arguments fall back to raw string."""
-        mock_response = Mock()
-        mock_response.raise_for_status = Mock()
-
-        async def mock_aiter_lines():
-            # Tool call with invalid JSON in arguments
-            yield (
-                "data: "
-                + '{"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_123", "function": {"name": "search", "arguments": "invalid json {"}}]}}]}'
-            )
-            yield "data: [DONE]"
-
-        mock_response.aiter_lines = mock_aiter_lines
-
-        mock_client = Mock(spec=httpx.AsyncClient)
-        mock_stream_cm = Mock()
-        mock_stream_cm.__aenter__ = AsyncMock(return_value=mock_response)
-        mock_stream_cm.__aexit__ = AsyncMock(return_value=None)
-        mock_client.stream = Mock(return_value=mock_stream_cm)
-        provider.client = mock_client
+        provider.client = _FakeSyncClient(lines=[
+            'data: {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_123", "function": {"name": "search", "arguments": "invalid json {"}}]}}]}',
+            "data: [DONE]",
+        ])
 
         text, tool_events, usage = await provider.send_message_blocking(
             [{"role": "user", "content": "Search"}], "System prompt"
@@ -360,21 +363,10 @@ class TestSendMessageBlocking:
 
     async def test_send_message_blocking_no_usage(self, provider):
         """Test that missing usage data defaults to zero."""
-        mock_response = Mock()
-        mock_response.raise_for_status = Mock()
-
-        async def mock_aiter_lines():
-            yield "data: " + '{"choices": [{"delta": {"content": "Hello"}}]}'
-            yield "data: [DONE]"
-
-        mock_response.aiter_lines = mock_aiter_lines
-
-        mock_client = Mock(spec=httpx.AsyncClient)
-        mock_stream_cm = Mock()
-        mock_stream_cm.__aenter__ = AsyncMock(return_value=mock_response)
-        mock_stream_cm.__aexit__ = AsyncMock(return_value=None)
-        mock_client.stream = Mock(return_value=mock_stream_cm)
-        provider.client = mock_client
+        provider.client = _FakeSyncClient(lines=[
+            'data: {"choices": [{"delta": {"content": "Hello"}}]}',
+            "data: [DONE]",
+        ])
 
         text, tool_events, usage = await provider.send_message_blocking(
             [{"role": "user", "content": "Hi"}], "System prompt"
@@ -394,31 +386,52 @@ class TestSendMessageBlocking:
             )
 
 
+class TestPayloadExtraMerge:
+    """UG-2 H6b: provider-specific `extra` is merged into the request body, minus
+    the Anthropic-only thinking_budget_tokens that get_provider_config injects."""
+
+    async def test_extra_merged_and_thinking_budget_tokens_dropped(self):
+        config = ProviderConfig(
+            provider_type="openai_compatible",
+            model="qwen3-coder-30b-a3b",
+            endpoint="http://localhost:8081/v1",
+            max_tokens=2048,
+            temperature=0.3,
+            extra={
+                "chat_template_kwargs": {"enable_thinking": False},
+                "reasoning_format": "none",
+                "stop": ["<|im_end|>"],
+                # get_provider_config() injects this for the Anthropic path — it is
+                # NOT an OpenAI/llama-server field and must be filtered out.
+                "thinking_budget_tokens": None,
+            },
+        )
+        provider = OpenAICompatibleProvider(config)
+        client = _FakeSyncClient(lines=["data: [DONE]"])
+        provider.client = client
+
+        async for _ in provider.send_message([{"role": "user", "content": "hi"}], "sys"):
+            pass
+
+        body = client.last_json
+        assert body["model"] == "qwen3-coder-30b-a3b"
+        assert body["chat_template_kwargs"] == {"enable_thinking": False}
+        assert body["reasoning_format"] == "none"
+        assert body["stop"] == ["<|im_end|>"]
+        assert "thinking_budget_tokens" not in body   # the leak guard
+
+
 class TestSendMessageStreaming:
     """Test streaming message sending."""
 
     async def test_send_message_streaming_text_only(self, provider):
         """Test streaming with text-only response."""
-        mock_response = Mock()
-        mock_response.raise_for_status = Mock()
-
-        async def mock_aiter_lines():
-            yield "data: " + '{"choices": [{"delta": {"content": "Hello"}}]}'
-            yield "data: " + '{"choices": [{"delta": {"content": " there"}}]}'
-            yield (
-                "data: "
-                + '{"choices": [{"delta": {}}], "usage": {"prompt_tokens": 2, "completion_tokens": 2}}'
-            )
-            yield "data: [DONE]"
-
-        mock_response.aiter_lines = mock_aiter_lines
-
-        mock_client = Mock(spec=httpx.AsyncClient)
-        mock_stream_cm = Mock()
-        mock_stream_cm.__aenter__ = AsyncMock(return_value=mock_response)
-        mock_stream_cm.__aexit__ = AsyncMock(return_value=None)
-        mock_client.stream = Mock(return_value=mock_stream_cm)
-        provider.client = mock_client
+        provider.client = _FakeSyncClient(lines=[
+            'data: {"choices": [{"delta": {"content": "Hello"}}]}',
+            'data: {"choices": [{"delta": {"content": " there"}}]}',
+            'data: {"choices": [{"delta": {}}], "usage": {"prompt_tokens": 2, "completion_tokens": 2}}',
+            "data: [DONE]",
+        ])
 
         events = []
         async for event in provider.send_message(
@@ -437,23 +450,12 @@ class TestSendMessageStreaming:
 
     async def test_send_message_streaming_handles_empty_deltas(self, provider):
         """Test that empty delta chunks (heartbeats) are handled gracefully."""
-        mock_response = Mock()
-        mock_response.raise_for_status = Mock()
-
-        async def mock_aiter_lines():
-            yield "data: " + '{"choices": [{"delta": {"content": "Hello"}}]}'
-            yield "data: " + '{"choices": [{"delta": {}}]}'  # Empty delta (heartbeat)
-            yield "data: " + '{"choices": [{"delta": {"content": " world"}}]}'
-            yield "data: [DONE]"
-
-        mock_response.aiter_lines = mock_aiter_lines
-
-        mock_client = Mock(spec=httpx.AsyncClient)
-        mock_stream_cm = Mock()
-        mock_stream_cm.__aenter__ = AsyncMock(return_value=mock_response)
-        mock_stream_cm.__aexit__ = AsyncMock(return_value=None)
-        mock_client.stream = Mock(return_value=mock_stream_cm)
-        provider.client = mock_client
+        provider.client = _FakeSyncClient(lines=[
+            'data: {"choices": [{"delta": {"content": "Hello"}}]}',
+            'data: {"choices": [{"delta": {}}]}',  # Empty delta (heartbeat)
+            'data: {"choices": [{"delta": {"content": " world"}}]}',
+            "data: [DONE]",
+        ])
 
         events = []
         async for event in provider.send_message(
@@ -465,6 +467,17 @@ class TestSendMessageStreaming:
         assert len(events) == 3
         assert events[0].text == "Hello"
         assert events[1].text == " world"
+
+    async def test_send_message_streaming_surfaces_server_error(self, provider):
+        """UG-2: a non-2xx (e.g. llama-server 400 context overflow) surfaces the
+        server's error body as a RuntimeError, not a silent empty stream."""
+        provider.client = _FakeSyncClient(stream_error=(400, "context size exceeded"))
+
+        with pytest.raises(RuntimeError, match="context size exceeded"):
+            async for _ in provider.send_message(
+                [{"role": "user", "content": "Hi"}], "System prompt"
+            ):
+                pass
 
     async def test_send_message_streaming_not_connected(self, provider):
         """Test that streaming raises error when not connected."""

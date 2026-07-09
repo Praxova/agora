@@ -98,11 +98,20 @@ system_prompt: >-
   requested operations, handle errors gracefully, and report results
   concisely.
 provider:
-  type: ollama
-  model: qwen2.5:32b
-  endpoint: http://localhost:11434
-  max_tokens: 8192
-  temperature: 0.1
+  # UG-2/H3: the all-local hybrid brain runs on llama-server (30B-A3B on CPU)
+  # via openai_compatible. The server itself is UG-3 (a Docker service on 8081).
+  type: openai_compatible
+  model: qwen3-coder-30b-a3b          # as llama-server advertises it on /v1/models
+  endpoint: http://localhost:8081/v1
+  api_key_env: AGORA_HYBRID_API_KEY   # optional — empty ⇒ no auth header (llama-server has no --api-key)
+  max_tokens: 2048
+  temperature: 0.3
+  extra:
+    # H6b: thinking-off recipe (same as the voice 4B) — or the answer dies in the
+    # reasoning block. openai_compatible passes `extra` straight into the payload.
+    chat_template_kwargs: {enable_thinking: false}
+    reasoning_format: none
+    stop: ["<|im_end|>"]
 mcp_servers:
   - name: filesystem
     command: npx
