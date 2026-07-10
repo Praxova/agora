@@ -128,13 +128,14 @@ nvidia-smi --query-gpu=memory.used --format=csv,noheader   # should rise ~3.2 GB
 
 ## Step 4 — Kerux server
 
-Does not auto-start. From the Kerux repo, with its venv:
+Does not auto-start. From the Kerux repo, with its venv — source the stack-env helper first (the counterpart to Step 5's `voice_stack_env.sh`; it sets the shim upstream, the moshi engine URLs, llama-server, and `KERUX_HYBRID_AGENT=tool-proxy`, then validates):
 ```bash
 cd ~/projects/kerux
-uv run kerux        # console script → uvicorn kerux.server:app on KERUX_HOST/KERUX_PORT (8004)
+source scripts/kerux_stack_env.sh   # exports + validates the stack wiring
+uv run kerux                        # → uvicorn kerux.server:app on KERUX_HOST/KERUX_PORT (8004)
 ```
 
-Kerux needs its env (upstream = the Agora shim, inbound auth, bind). If you use a `.env`, it's loaded via python-dotenv; otherwise export `KERUX_UPSTREAM_URL`, `KERUX_UPSTREAM_API_KEY`, `KERUX_API_KEY`, `KERUX_HOST`, `KERUX_PORT` first (see `~/projects/kerux/.env.example`).
+The shared secret matters: `KERUX_UPSTREAM_API_KEY` must equal Step 5's `AGORA_VOICE_SHIM_API_KEY` — put any non-default value in `~/projects/kerux/.env.kerux_stack` (untracked). Alternatively Kerux reads a `.env` via python-dotenv; exported vars win over `.env`. Full var surface: `~/projects/kerux/.env.example`.
 
 Verify:
 ```bash
