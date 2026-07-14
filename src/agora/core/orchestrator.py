@@ -167,6 +167,12 @@ class Orchestrator:
         # allow, torn down in release_all().
         self.dispatcher = None    # type: ignore[assignment]  # Dispatcher | None
         self.adapter_manager = None  # type: ignore[assignment]  # AdapterManager | None
+        # Scheduler is hosted alongside the Dispatcher — it produces
+        # events into event_log; the Dispatcher consumes them. Was
+        # previously imported only by tests and a manual script, so
+        # AGORA_ENABLE_SCHEDULER was a no-op in every production
+        # process until this landed.
+        self.scheduler = None  # type: ignore[assignment]  # Scheduler | None
 
     # -----------------------------------------------------------------
     # Runtime lifecycle
@@ -395,6 +401,17 @@ class Orchestrator:
                 logger.exception("Error stopping adapter manager")
             self.adapter_manager = None
 
+        # Stop scheduler AFTER the adapter manager (both are event
+        # producers) and BEFORE the dispatcher (the consumer). Draining
+        # producers first keeps the dispatcher from picking up rows
+        # while the process is coming down.
+        if self.scheduler is not None:
+            try:
+                await self.scheduler.stop()
+            except Exception:
+                logger.exception("Error stopping scheduler")
+            self.scheduler = None
+
         # Stop dispatcher (event-driven daemon)
         if self.dispatcher is not None:
             try:
@@ -540,6 +557,31 @@ class Orchestrator:
 
         if self.dispatcher is not None:
             await self.start_adapters(self.dispatcher)
+
+        # Scheduler — hosted in the same process as the Dispatcher.
+        # ``Scheduler.start()`` already no-ops internally when
+        # ENABLE_SCHEDULER is off; the outer guard is belt-and-
+        # suspenders and matches the Dispatcher block's shape so
+        # the two are visibly symmetric. ``FOR UPDATE SKIP LOCKED``
+        # in schedule dispatch makes accidental double-hosting safe
+        # (Gall — the box is single-instance but the row-level lock
+        # tolerates a second one appearing transiently).
+        if _config.ENABLE_SCHEDULER and self.scheduler is None:
+            from agora.core.event_log import EventLog
+            from agora.core.scheduler import Scheduler
+            from agora.core.schedules import ScheduleManager
+
+            self.scheduler = Scheduler(
+                db=self.db,
+                event_log=EventLog(self.db),
+                schedule_manager=ScheduleManager(self.db),
+            )
+            try:
+                await self.scheduler.start()
+                logger.info("Scheduler started")
+            except Exception:
+                logger.exception("Failed to start scheduler")
+                self.scheduler = None
 
     async def start_adapters(self, dispatcher) -> None:
         """Instantiate and start configured source adapters.
