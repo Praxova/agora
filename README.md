@@ -76,6 +76,52 @@ agora gui
 
 See [docs/CLI.md](docs/CLI.md) for the full command reference and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for detailed setup instructions.
 
+### Event-driven daemon (feature flags)
+
+The Scheduler + Dispatcher daemon architecture is opt-in via three
+environment variables. Off by default; every Agora process (CLI or GUI)
+that constructs an [Orchestrator](src/agora/core/orchestrator.py) hosts
+them in-process when the flags are set:
+
+```bash
+export AGORA_ENABLE_EVENT_SYSTEM=1   # gates the whole event pipeline
+export AGORA_ENABLE_DISPATCHER=1     # consumer: routes events → agents
+export AGORA_ENABLE_SCHEDULER=1      # producer: cron-style ticks
+```
+
+Agora reads these directly from the process environment — no dotenv
+loader. Export them in the same shell you launch `agora` / `agora chat`
+from, or add them to `~/.bashrc` / `~/.profile` for durability.
+
+For the GUI (started from a `.desktop` launcher, which does NOT inherit
+your interactive shell's environment), wrap the exec line:
+
+```ini
+Exec=/bin/bash -lc "AGORA_ENABLE_EVENT_SYSTEM=1 AGORA_ENABLE_DISPATCHER=1 AGORA_ENABLE_SCHEDULER=1 /home/USER/projects/agora/.venv/bin/agora-gui"
+```
+
+To confirm the daemons are actually running end-to-end, wire a heartbeat
+schedule to a local-model agent (zero cloud spend) and watch it fire:
+
+```bash
+agora schedule add --name accept-heartbeat \
+  --expression "every 1 minutes" --source-type schedule \
+  --source-instance accept-heartbeat --payload '{"task": "reply OK"}'
+agora dispatch-rule add --source-type schedule \
+  --source-instance accept-heartbeat --agent dev-ops
+```
+
+Then start any Agora process (`agora chat …` or the GUI) — the
+orchestrator hosts the daemons at boot. Within ~2 minutes you should see
+`Scheduler started` in the logs, a new `agent_executions` row for the
+heartbeat, and `agora schedule list` showing `last_fired` / `next_fire`
+advancing. Disable (don't delete) the heartbeat once satisfied:
+
+```bash
+agora schedule disable <id-prefix>
+agora dispatch-rule disable <id-prefix>
+```
+
 ## Project Structure
 
 ```
