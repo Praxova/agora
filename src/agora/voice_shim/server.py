@@ -48,6 +48,7 @@ from agora.voice_shim.translation import (
     require_streaming,
     resolve_agent_id,
 )
+from agora.voice_shim.ui_context import prepend_ui_context
 
 logger = logging.getLogger(__name__)
 
@@ -444,6 +445,13 @@ async def _handle_chat_completion(request: Request) -> Any:
     agent_id = resolve_agent_id(model, registry)
     prompt = extract_latest_user_message(messages)
     voice_mode = _effective_voice_mode(extra_body)
+
+    # UI-context prepend (Unit 5 of the ui_context_v0 brief). No-op
+    # when ``AGORA_SHIM_UI_CONTEXT`` is off; silent skip on any
+    # failure so the voice path never degrades because the GUI is
+    # closed. Runs BEFORE runtime materialisation so the block rides
+    # the runtime's user turn.
+    prompt = await prepend_ui_context(prompt)
 
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     logger.info(
