@@ -95,6 +95,17 @@ def main() -> None:
     )
     window.show()
 
+    # -- UI Context MCP + REST server (opt-in via AGORA_ENABLE_UI_MCP) ----
+    # Started AFTER MainWindow construction so widgets have registered
+    # any providers they own before the first request lands. The Qt
+    # bridge is attached to the main window so it's cleaned up with
+    # the GUI on shutdown. Silent no-op when the flag is off.
+    from agora.ui_context.server import start_ui_context_server
+    try:
+        start_ui_context_server(parent=window)
+    except Exception:
+        logger.exception("agora-ui context server failed to start")
+
     # -- Run with QtAsyncio -----------------------------------------------
     # This replaces app.exec() — it runs Qt's event loop as an asyncio
     # event loop, so all our async backend methods work with await.

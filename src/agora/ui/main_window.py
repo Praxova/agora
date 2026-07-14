@@ -1786,6 +1786,15 @@ class MainWindow(QMainWindow):
                 await chat.release()
             self._chat_widgets.clear()
 
+            # Stop the UI context server (if the flag was on at boot)
+            # BEFORE orchestrator release — a stuck HTTP handler must
+            # never hold up backend teardown.
+            try:
+                from agora.ui_context.server import stop_ui_context_server
+                stop_ui_context_server(timeout=3.0)
+            except Exception:
+                logger.exception("Error stopping UI context server")
+
             await self._orchestrator.release_all()
 
             # Phase 7.6b-2: terminate the audio service subprocess if
