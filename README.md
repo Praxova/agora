@@ -122,6 +122,40 @@ agora schedule disable <id-prefix>
 agora dispatch-rule disable <id-prefix>
 ```
 
+### UI context server (agora-ui MCP)
+
+An MCP server hosted **inside the GUI process** exposes what the user is
+currently looking at — four verbs (`ui_list_panels`, `ui_read_panel`,
+`ui_act`, `ui_focus`) plus two plain REST convenience routes
+(`GET /context/manifest`, `GET /context/focused`) on loopback. External
+clients like Claude Code can register it and read the GUI's live state;
+the voice shim optionally pulls it per request. Off by default:
+
+```bash
+export AGORA_ENABLE_UI_MCP=1        # start the server when the GUI boots
+export AGORA_UI_MCP_PORT=8005       # optional — default 8005, loopback only
+```
+
+Once the GUI is up with panels registered, hook it into Claude Code:
+
+```bash
+claude mcp add --transport http agora-ui http://127.0.0.1:8005/mcp
+```
+
+Then `ui_list_panels` shows registered panels (v0 ships one:
+`pm_dashboard`), `ui_focus("pm_dashboard")` + `ui_read_panel` returns
+the AccessKit-shaped tree with the reveal action in
+`annotations["actions"]`, and `ui_act reveal {"task_id": "T-42"}`
+selects and focuses that task in the Gantt / Mind Map view.
+
+The voice shim can automatically prepend the same context to every
+chat-completions turn — flag-gated, 300 ms total budget, silent-skip if
+the GUI is closed:
+
+```bash
+export AGORA_SHIM_UI_CONTEXT=1
+```
+
 ## Project Structure
 
 ```
