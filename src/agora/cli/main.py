@@ -1404,6 +1404,284 @@ def schedule_disable(schedule_id: str) -> None:
     run_async(_run())
 
 
+# ---------------------------------------------------------------------------
+# `agora dispatch-rule` group (daemon-host Unit 2)
+# ---------------------------------------------------------------------------
+#
+# Symmetric with the `agora schedule` group above. Rules answer
+# "which agent handles an event fired by <source_type, source_instance>?"
+# — the runbook lands a schedule via ``agora schedule add`` and pairs
+# it with a rule here so ``dispatcher.route_event`` resolves the
+# handler at fire time.
+#
+# NULL vs empty source_instance is the load-bearing distinction:
+# the matcher (dispatch_rules.route_event) treats a NULL
+# source_instance as a type-wide rule that matches any instance of
+# the type at LOWER PRECEDENCE than an exact ``type:instance`` rule.
+# We map an omitted ``--source-instance`` flag to Python ``None``
+# so DispatchRuleManager.create() persists NULL — do NOT coerce to
+# empty string.
+
+
+async def _resolve_dispatch_rule_prefix(manager, prefix: str):
+    """Resolve a full ID or 8+ char prefix to a unique DispatchRule.
+
+    Returns ``(rule, error_message)``. On success, error_message is None.
+    On failure, rule is None and error_message is the string to display.
+    Mirrors :func:`_resolve_schedule_prefix` exactly — same UX for
+    ambiguous / unknown prefixes.
+    """
+    all_rules = await manager.list_all()
+    matches = [r for r in all_rules if r.rule_id.startswith(prefix)]
+    if len(matches) == 0:
+        return None, f"No dispatch rule matches '{prefix}'."
+    if len(matches) > 1:
+        listing = "\n".join(
+            f"  [dim]{r.rule_id}[/dim]  "
+            f"{r.source_type}:{r.source_instance or '*'} → {r.agent_id}"
+            for r in matches
+        )
+        return None, (
+            f"Ambiguous prefix '{prefix}' matches {len(matches)} rules:\n"
+            f"{listing}"
+        )
+    return matches[0], None
+
+
+@cli.group("dispatch-rule")
+def dispatch_rule() -> None:
+    """Manage event → agent routing rules (Phase 3).
+
+    A rule pairs an event source (``--source-type`` +
+    ``--source-instance``) with the ``--agent`` that should handle
+    events from it. When a scheduled event fires without an
+    ``intended_agent`` hint on its envelope, the dispatcher's
+    ``route_event`` walks the rule table looking for a match; a
+    missing rule surfaces as ``no_route`` in ``event_log`` —
+    silent-void territory this group closes.
+
+    Rule precedence: exact ``type:instance`` matches beat
+    type-wide (``instance IS NULL``) matches. To WIDEN a rule from
+    exact to type-wide, ``remove`` and ``add`` — the ``update``
+    verb cannot clear ``source_instance`` to NULL because the
+    manager's signature reserves ``None`` for "unchanged".
+    """
+    pass
+
+
+@dispatch_rule.command("list")
+@click.option("--active-only", is_flag=True, help="Only show active rules")
+def dispatch_rule_list(active_only: bool) -> None:
+    """List configured dispatch rules."""
+
+    async def _run():
+        db, _registry, _bus = await _load_system()
+        try:
+            from agora.core.dispatch_rules import DispatchRuleManager
+            mgr = DispatchRuleManager(db)
+            rows = await mgr.list_all(active_only=active_only)
+
+            if not rows:
+                console.print("[dim]No dispatch rules configured.[/dim]")
+                return
+
+            table = Table(title=f"Dispatch rules ({len(rows)})")
+            table.add_column("ID", style="dim", no_wrap=True)
+            table.add_column("Source", style="magenta")
+            table.add_column("Agent", style="bold")
+            table.add_column("Priority", justify="right")
+            table.add_column("Active", no_wrap=True)
+            table.add_column("Notes", style="dim")
+
+            for r in rows:
+                active_cell = (
+                    "[green]yes[/green]" if r.active else "[red]no[/red]"
+                )
+                # NULL source_instance renders as ``type:*`` (the
+                # matcher's "any instance of this type" wildcard);
+                # empty-string would render identically but means
+                # something different at the SQL level, so DON'T
+                # collapse the two here.
+                source_cell = (
+                    f"{r.source_type}:{r.source_instance}"
+                    if r.source_instance
+                    else f"{r.source_type}:*"
+                )
+                table.add_row(
+                    r.rule_id[:8],
+                    source_cell,
+                    r.agent_id,
+                    str(r.priority),
+                    active_cell,
+                    r.notes or "-",
+                )
+            console.print(table)
+        finally:
+            await db.close()
+
+    run_async(_run())
+
+
+@dispatch_rule.command("add")
+@click.option("--source-type", required=True,
+              type=click.Choice(_EVENT_SOURCE_TYPE_VALUES),
+              help="EventSourceType value this rule matches")
+@click.option("--source-instance", default=None,
+              help="Specific source instance identifier. Omit for a "
+                   "type-wide rule (matches any instance at lower "
+                   "precedence than exact rules).")
+@click.option("--agent", required=True,
+              help="Agent id to route matching events to. WARNING is "
+                   "printed (not fatal) if the id is not in the "
+                   "registry — the dispatcher does not registry-"
+                   "validate rule targets, so a typo silently "
+                   "no-routes at fire time.")
+@click.option("--priority", default=100, show_default=True,
+              type=int, help="Lower number = higher precedence")
+@click.option("--notes", default="",
+              help="Free-form operator-facing description")
+@click.option("--inactive", is_flag=True,
+              help="Create with active=False (still visible in "
+                   "``list``; skip during matching)")
+def dispatch_rule_add(
+    source_type: str,
+    source_instance: str | None,
+    agent: str,
+    priority: int,
+    notes: str,
+    inactive: bool,
+) -> None:
+    """Create a new dispatch rule."""
+
+    async def _run():
+        db, registry, _bus = await _load_system()
+        try:
+            from agora.core.dispatch_rules import DispatchRuleManager
+            from agora.core.models import EventSourceType
+
+            # Registry warn — non-fatal because a rule can legitimately
+            # reference an agent that will be loaded later, and the
+            # dispatcher's route_event() never registry-validates
+            # rule targets anyway. But loudly print so a typo
+            # ("dev-op" vs "dev-ops") doesn't silently no-route
+            # every future fire.
+            if registry.get(agent) is None:
+                console.print(
+                    f"[yellow]Warning: agent {agent!r} is not in the "
+                    "registry. The rule will be created, but events "
+                    "matching it will no-route at dispatch time until "
+                    "the agent exists.[/yellow]"
+                )
+
+            mgr = DispatchRuleManager(db)
+            rule = await mgr.create(
+                source_type=EventSourceType(source_type),
+                agent_id=agent,
+                source_instance=source_instance,   # None → NULL, load-bearing
+                priority=priority,
+                active=not inactive,
+                notes=notes,
+            )
+            source_display = (
+                f"{rule.source_type}:{rule.source_instance}"
+                if rule.source_instance else f"{rule.source_type}:*"
+            )
+            console.print(
+                f"Created dispatch rule {rule.rule_id} "
+                f"({source_display} → {rule.agent_id}, "
+                f"priority={rule.priority}, "
+                f"active={rule.active})."
+            )
+        finally:
+            await db.close()
+
+    run_async(_run())
+
+
+@dispatch_rule.command("remove")
+@click.argument("rule_id")
+def dispatch_rule_remove(rule_id: str) -> None:
+    """Remove a dispatch rule by ID or 8+ char prefix."""
+
+    async def _run():
+        db, _registry, _bus = await _load_system()
+        try:
+            from agora.core.dispatch_rules import DispatchRuleManager
+            mgr = DispatchRuleManager(db)
+            target, err = await _resolve_dispatch_rule_prefix(mgr, rule_id)
+            if target is None:
+                console.print(f"[red]{err}[/red]")
+                raise click.exceptions.Exit(code=1)
+            deleted = await mgr.delete(target.rule_id)
+            if not deleted:
+                console.print(
+                    f"[red]Failed to delete dispatch rule "
+                    f"{target.rule_id}.[/red]"
+                )
+                raise click.exceptions.Exit(code=1)
+            console.print(f"Deleted dispatch rule {target.rule_id}.")
+        finally:
+            await db.close()
+
+    run_async(_run())
+
+
+@dispatch_rule.command("enable")
+@click.argument("rule_id")
+def dispatch_rule_enable(rule_id: str) -> None:
+    """Enable a dispatch rule (sets active=True)."""
+
+    async def _run():
+        db, _registry, _bus = await _load_system()
+        try:
+            from agora.core.dispatch_rules import DispatchRuleManager
+            mgr = DispatchRuleManager(db)
+            target, err = await _resolve_dispatch_rule_prefix(mgr, rule_id)
+            if target is None:
+                console.print(f"[red]{err}[/red]")
+                raise click.exceptions.Exit(code=1)
+            updated = await mgr.update(target.rule_id, active=True)
+            if updated is None:
+                console.print(
+                    f"[red]Could not enable dispatch rule "
+                    f"{target.rule_id}.[/red]"
+                )
+                raise click.exceptions.Exit(code=1)
+            console.print(f"Enabled dispatch rule {target.rule_id}.")
+        finally:
+            await db.close()
+
+    run_async(_run())
+
+
+@dispatch_rule.command("disable")
+@click.argument("rule_id")
+def dispatch_rule_disable(rule_id: str) -> None:
+    """Disable a dispatch rule (sets active=False; row is kept)."""
+
+    async def _run():
+        db, _registry, _bus = await _load_system()
+        try:
+            from agora.core.dispatch_rules import DispatchRuleManager
+            mgr = DispatchRuleManager(db)
+            target, err = await _resolve_dispatch_rule_prefix(mgr, rule_id)
+            if target is None:
+                console.print(f"[red]{err}[/red]")
+                raise click.exceptions.Exit(code=1)
+            updated = await mgr.update(target.rule_id, active=False)
+            if updated is None:
+                console.print(
+                    f"[red]Could not disable dispatch rule "
+                    f"{target.rule_id}.[/red]"
+                )
+                raise click.exceptions.Exit(code=1)
+            console.print(f"Disabled dispatch rule {target.rule_id}.")
+        finally:
+            await db.close()
+
+    run_async(_run())
+
+
 # --- Side-effect-only imports: subcommands defined in sibling modules
 # attach themselves to the `cli` group via @cli.command() decorators at
 # import time. Keep these at the bottom so `cli` is fully defined first.
