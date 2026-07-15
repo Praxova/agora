@@ -225,6 +225,32 @@ SCHEMA_SQL = [
     )
     """,
 
+    # --- Mind map: brainstorm canvas (v0) ---
+    """
+    CREATE TABLE IF NOT EXISTS mind_maps (
+        map_id      TEXT PRIMARY KEY,
+        title       TEXT NOT NULL,
+        created_at  TIMESTAMPTZ NOT NULL,
+        updated_at  TIMESTAMPTZ NOT NULL,
+        metadata    JSONB NOT NULL DEFAULT '{}'
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mind_map_nodes (
+        node_id     TEXT PRIMARY KEY,
+        map_id      TEXT NOT NULL REFERENCES mind_maps(map_id)
+                    ON DELETE CASCADE,
+        parent_id   TEXT REFERENCES mind_map_nodes(node_id)
+                    ON DELETE CASCADE,
+        position    INTEGER NOT NULL,
+        text        TEXT NOT NULL,
+        notes       TEXT,
+        style       JSONB,
+        created_at  TIMESTAMPTZ NOT NULL,
+        updated_at  TIMESTAMPTZ NOT NULL
+    )
+    """,
+
     # --- Local task delegation (KAIROS-inspired) ---
     """
     CREATE TABLE IF NOT EXISTS local_tasks (
@@ -487,6 +513,9 @@ SCHEMA_SQL = [
 
     # triage_rule_suggestions (Phase 6)
     "CREATE INDEX IF NOT EXISTS idx_triage_suggestions_created ON triage_rule_suggestions(created_at DESC)",
+
+    # mind_map_nodes — tree traversal by (map, parent)
+    "CREATE INDEX IF NOT EXISTS idx_mind_map_nodes_map_parent ON mind_map_nodes(map_id, parent_id)",
 ]
 
 
@@ -672,6 +701,22 @@ class Database:
                 return await conn.fetchval(query, *args, column=column)
         return await self._dispatch(_do())
 
+    async def transaction(self, fn: Any) -> Any:
+        """Run ``await fn(conn)`` inside a single connection + transaction.
+
+        ``fn`` is an async callable receiving one asyncpg connection; it
+        may issue several statements that all commit or roll back
+        together. Routed through the same background-loop dispatch as the
+        other helpers, so it is QtAsyncio-safe. Used for multi-statement
+        mutations that must be atomic — e.g. mind-map sibling renumbering
+        under concurrent agent edits.
+        """
+        async def _do():
+            async with self._pool.acquire() as conn:
+                async with conn.transaction():
+                    return await fn(conn)
+        return await self._dispatch(_do())
+
     # -----------------------------------------------------------------
     # Conversation watermark queries — F3 (open-mic live reply display)
     #
@@ -727,6 +772,7 @@ class Database:
         """
         tables = [
             "reports", "notes", "tasks", "milestones",
+            "mind_map_nodes", "mind_maps",
             "adapter_state",
             "triage_rule_suggestions",
             "agent_facts", "agent_tasks", "agent_thread_memory",
