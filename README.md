@@ -206,7 +206,25 @@ mindmap` returns an indented outline; the action vocabulary
 **Voice-driven brainstorming (before mcp_http lands):** a stdio MCP
 server exposes the same write vocabulary (minus `reveal`) directly on
 the DB, so a bound agent can edit the map from a spoken, escalated
-request today. Add it to the agent's MCP config:
+request today.
+
+The one-step path is the **central MCP registry** — seed it once, then
+assign the server to the voice-bound agent from the MCP Registry panel
+(or agora-admin's assign tool) with no YAML surgery:
+
+```bash
+# Idempotent add-or-update of agora-mindmap (and agora-pm), then a
+# test_server() smoke. Re-run any time the command/description changes.
+python -m agora.mindmap.mcp_server --register
+```
+
+To register an agent for **headless** testing in Claude Code directly:
+
+```bash
+claude mcp add agora-mindmap -- /home/USER/projects/agora/.venv/bin/python -m agora.mindmap.mcp_server
+```
+
+Or hand-write it into an agent's MCP config:
 
 ```json
 {

@@ -149,3 +149,35 @@ class TestTools:
 
     async def test_unknown_map_error(self, wired):
         assert "No map matches" in await srv.get_outline("nope")
+
+
+# ---------------------------------------------------------------------------
+# Central-registry seeding (Unit 6 amendment)
+# ---------------------------------------------------------------------------
+
+
+class TestEnsureRegistered:
+    async def test_builds_expected_entry(self):
+        entry = srv.build_registry_entry()
+        assert entry.registry_id == "agora-mindmap"
+        assert entry.args == ["-m", "agora.mindmap.mcp_server"]
+        assert entry.transport == "stdio"
+        # command is a python interpreter path (this venv's).
+        assert "python" in entry.command
+
+    async def test_add_then_idempotent_update(self, db):
+        from agora.core.mcp_registry import MCPRegistry
+
+        registry = MCPRegistry(db)
+        assert await registry.get("agora-mindmap") is None
+
+        await srv.ensure_registered(registry)
+        first = await registry.list_all()
+        assert any(e.registry_id == "agora-mindmap" for e in first)
+
+        # Re-running must UPDATE, not duplicate.
+        await srv.ensure_registered(registry)
+        second = await registry.list_all()
+        assert len(second) == len(first)
+        entry = await registry.get("agora-mindmap")
+        assert entry.name == "Agora Mind Map"

@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -31,6 +32,18 @@ from agora.core.database import Database
 from agora.mindmap.manager import MindMapManager
 
 logger = logging.getLogger(__name__)
+
+# Central-registry identity (Unit 6 amendment). registry_id is the
+# lookup key; ensure_registered() is idempotent add-or-update.
+REGISTRY_ID = "agora-mindmap"
+REGISTRY_NAME = "Agora Mind Map"
+REGISTRY_DESCRIPTION = (
+    "Brainstorm mind-map MCP server. Read with list_maps / get_outline "
+    "(indented text — node ids in [brackets]); write with add_node, "
+    "rename_node, set_notes, move_node, delete_node, create_map. "
+    "Assign to the voice-bound agent so spoken 'add a branch under X' "
+    "renders on the GUI canvas."
+)
 
 _db: Database | None = None
 _manager: MindMapManager | None = None
@@ -247,16 +260,93 @@ async def create_map(title: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Central registry seeding (Unit 6 amendment)
+# ---------------------------------------------------------------------------
+
+
+def build_registry_entry() -> Any:
+    """The ``agora-mindmap`` registry entry — command is THIS venv's
+    python so the spawned server matches the environment that seeded it."""
+    from agora.core.models import MCPRegistryEntry
+    return MCPRegistryEntry(
+        registry_id=REGISTRY_ID,
+        name=REGISTRY_NAME,
+        description=REGISTRY_DESCRIPTION,
+        command=sys.executable,
+        args=["-m", "agora.mindmap.mcp_server"],
+        env={},
+        transport="stdio",
+    )
+
+
+async def ensure_registered(registry: Any) -> Any:
+    """Idempotently add-or-update the ``agora-mindmap`` registry entry.
+
+    Keyed on ``registry_id`` so re-running ``--register`` after a
+    command/description change refreshes the row instead of erroring.
+    Returns the entry.
+    """
+    entry = build_registry_entry()
+    existing = await registry.get(entry.registry_id)
+    if existing is None:
+        await registry.add(entry)
+        logger.info("Registered %s in the MCP registry.", entry.registry_id)
+    else:
+        await registry.update(entry)
+        logger.info("Updated %s in the MCP registry.", entry.registry_id)
+    return entry
+
+
+async def _register_cli() -> int:
+    """``--register`` flow: seed agora-mindmap (and agora-pm, which is
+    scope-adjacent and pre-approved), then smoke the mindmap server with
+    the registry's own test_server(). Returns a process exit code."""
+    from agora.core.mcp_registry import MCPRegistry
+    from agora.pm.mcp_server import ensure_registered as ensure_pm
+
+    dsn = os.environ.get(
+        "AGORA_DATABASE_URL",
+        "postgresql://agora:agora_dev@localhost:5433/agora",
+    )
+    db = Database(dsn)
+    await db.connect()
+    try:
+        registry = MCPRegistry(db)
+        entry = await ensure_registered(registry)
+        await ensure_pm(registry)
+        print(f"Registered {entry.registry_id} (and agora-pm) in the registry.")
+        print("Smoke-testing the server via registry.test_server()…")
+        result = await registry.test_server(entry)
+        ok = result.get("success")
+        print(
+            f"  {'OK' if ok else 'FAIL'}: {result.get('message', '')} "
+            f"(tools: {len(result.get('tools', []))}, "
+            f"{result.get('elapsed', 0):.1f}s)"
+        )
+        return 0 if ok else 1
+    finally:
+        await db.close()
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
 
 def main() -> None:
-    """Run the Agora Mind Map MCP server (stdio transport)."""
+    """Run the Agora Mind Map MCP server (stdio transport).
+
+    With ``--register``, instead seed the central MCP registry (this
+    server + agora-pm) and smoke-test it, then exit — so operator agent
+    assignment is one registry operation, not YAML surgery.
+    """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
     )
+    if "--register" in sys.argv[1:]:
+        import asyncio
+        raise SystemExit(asyncio.run(_register_cli()))
     mcp.run(transport="stdio")
 
 

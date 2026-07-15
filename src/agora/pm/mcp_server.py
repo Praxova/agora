@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -626,15 +627,87 @@ async def pm_list_reports(
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# Central registry seeding (Unit 6 amendment — same mechanism as mindmap)
+# ═══════════════════════════════════════════════════════════════════════════
+
+REGISTRY_ID = "agora-pm"
+REGISTRY_NAME = "Agora PM"
+REGISTRY_DESCRIPTION = (
+    "Project management MCP server. Exposes pm_create_task, pm_move_task, "
+    "pm_dashboard, and related tools for milestone/task tracking across "
+    "all Praxova projects."
+)
+
+
+def build_registry_entry():
+    """The ``agora-pm`` registry entry (command = this venv's python)."""
+    from agora.core.models import MCPRegistryEntry
+    return MCPRegistryEntry(
+        registry_id=REGISTRY_ID,
+        name=REGISTRY_NAME,
+        description=REGISTRY_DESCRIPTION,
+        command=sys.executable,
+        args=["-m", "agora.pm.mcp_server"],
+        env={},
+        transport="stdio",
+    )
+
+
+async def ensure_registered(registry):
+    """Idempotently add-or-update the ``agora-pm`` registry entry
+    (keyed on registry_id). Returns the entry."""
+    entry = build_registry_entry()
+    existing = await registry.get(entry.registry_id)
+    if existing is None:
+        await registry.add(entry)
+        logger.info("Registered %s in the MCP registry.", entry.registry_id)
+    else:
+        await registry.update(entry)
+        logger.info("Updated %s in the MCP registry.", entry.registry_id)
+    return entry
+
+
+async def _register_cli() -> int:
+    from agora.core.mcp_registry import MCPRegistry
+
+    dsn = os.environ.get(
+        "AGORA_DATABASE_URL",
+        "postgresql://agora:agora_dev@localhost:5433/agora",
+    )
+    db = Database(dsn)
+    await db.connect()
+    try:
+        registry = MCPRegistry(db)
+        entry = await ensure_registered(registry)
+        print(f"Registered {entry.registry_id} in the registry.")
+        result = await registry.test_server(entry)
+        ok = result.get("success")
+        print(
+            f"  {'OK' if ok else 'FAIL'}: {result.get('message', '')} "
+            f"(tools: {len(result.get('tools', []))})"
+        )
+        return 0 if ok else 1
+    finally:
+        await db.close()
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # Entry point
 # ═══════════════════════════════════════════════════════════════════════════
 
 def main():
-    """Run the Agora PM MCP server (stdio transport)."""
+    """Run the Agora PM MCP server (stdio transport).
+
+    With ``--register``, seed the central MCP registry with this server
+    and smoke-test it, then exit.
+    """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
     )
+    if "--register" in sys.argv[1:]:
+        import asyncio
+        raise SystemExit(asyncio.run(_register_cli()))
     mcp.run(transport="stdio")
 
 
