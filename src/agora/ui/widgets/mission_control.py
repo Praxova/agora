@@ -26,7 +26,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont
@@ -41,6 +41,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from agora.ui_context.protocol import (
+    DEFAULT_FULL_BUDGET_CHARS,
+    DEFAULT_SUMMARY_BUDGET_CHARS,
+    ActionResult,
+    ActionSpec,
+    ContextNode,
+)
+from agora.ui_context.registry import get_registry
+
 if TYPE_CHECKING:
     from agora.core.agent_executions import AgentExecutionManager
     from agora.core.dispatch_rules import DispatchRuleManager
@@ -48,6 +57,12 @@ if TYPE_CHECKING:
     from agora.core.schedules import ScheduleManager
 
 logger = logging.getLogger(__name__)
+
+# Execution statuses considered terminal/old — dropped FIRST under a
+# tight summary budget (the provider's compression order).
+_TERMINAL_STATUSES: frozenset[str] = frozenset({
+    "completed", "completed_with_handoff", "cancelled",
+})
 
 
 # Execution statuses that count as failures in the header strip. Cancelled
@@ -175,6 +190,14 @@ class MissionControl(QWidget):
 
         self._build_ui()
         self._start_refresh_timer()
+
+        # Register as ContextProvider #2. Idempotent replace on repeated
+        # construction; unregistered when the C++ side is destroyed so a
+        # later marshal finds nothing and returns cleanly.
+        get_registry().register(self)
+        self.destroyed.connect(
+            lambda _: get_registry().unregister(self.context_id),
+        )
 
     # ── UI construction ───────────────────────────────────────────────
 
@@ -381,6 +404,9 @@ class MissionControl(QWidget):
         self._executions = snap.executions
         self._counts = snap.counts
         self._apply_snapshot()
+        # Provider #2: the manifest describe-line + any focused read now
+        # reflect the fresh snapshot.
+        get_registry().mark_dirty(self.context_id)
 
     def _apply_snapshot(self) -> None:
         """Paint the current caches into the header + tables (Qt thread)."""
@@ -528,10 +554,397 @@ class MissionControl(QWidget):
         if self._on_open_triage is not None:
             self._on_open_triage()
 
+    # ── ContextProvider #2 ────────────────────────────────────────────
+
+    def context_describe(self) -> str:
+        """One-liner for the manifest (~30 tokens). Reads caches only."""
+        c = self._counts
+        cost = c.get("cost_today", 0.0)
+        return (
+            f"Mission Control — {c.get('schedules_total', 0)} schedules "
+            f"({c.get('schedules_enabled', 0)} enabled), "
+            f"{c.get('active_execs', 0)} active execs, "
+            f"{c.get('failures_24h', 0)} failures 24h, "
+            f"cost today ${cost:.2f}"
+        )
+
+    def context_actions(self) -> list[ActionSpec]:
+        """The simple write path this panel exists to prove, plus reveal."""
+        return [
+            ActionSpec(
+                name="enable_schedule",
+                description=(
+                    "Enable a schedule so it fires again. Resolves the "
+                    "schedule by exact name or by schedule-id prefix, the "
+                    "same forgiving way the CLI does."
+                ),
+                params={
+                    "schedule": {
+                        "type": "string",
+                        "description": "Schedule name or id-prefix.",
+                    },
+                },
+            ),
+            ActionSpec(
+                name="disable_schedule",
+                description=(
+                    "Disable a schedule so it stops firing. Resolves by "
+                    "name or id-prefix like enable_schedule."
+                ),
+                params={
+                    "schedule": {
+                        "type": "string",
+                        "description": "Schedule name or id-prefix.",
+                    },
+                },
+            ),
+            ActionSpec(
+                name="reveal",
+                description=(
+                    "Select and scroll to a row in one of the three "
+                    "tables. Use the id from any row in a summary/full read."
+                ),
+                params={
+                    "kind": {
+                        "type": "string",
+                        "description": "One of schedule | rule | execution.",
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "The row's id.",
+                    },
+                },
+            ),
+        ]
+
+    def context_act(
+        self, action: str, params: dict[str, Any],
+    ) -> ActionResult:
+        """Execute an action on the Qt thread (registry-marshaled)."""
+        if action in ("enable_schedule", "disable_schedule"):
+            return self._act_toggle_schedule(
+                params, enable=action == "enable_schedule",
+            )
+        if action == "reveal":
+            return self._act_reveal(params)
+        return ActionResult(
+            ok=False,
+            message=(
+                f"Unknown action {action!r} (enable_schedule / "
+                f"disable_schedule / reveal)."
+            ),
+        )
+
+    def _act_toggle_schedule(
+        self, params: dict[str, Any], *, enable: bool,
+    ) -> ActionResult:
+        selector = params.get("schedule")
+        if not isinstance(selector, str) or not selector.strip():
+            return ActionResult(
+                ok=False,
+                message="'schedule' is required (name or id-prefix).",
+            )
+        schedule, err = self._resolve_schedule(selector.strip())
+        if schedule is None:
+            return ActionResult(ok=False, message=err or "not found")
+
+        async def _do() -> None:
+            if enable:
+                await self._schedule_manager.enable(schedule.schedule_id)
+            else:
+                await self._schedule_manager.disable(schedule.schedule_id)
+            await self.refresh()
+
+        # We're on the Qt thread (marshaled); schedule the async toggle
+        # and report the intended new state. The next refresh — kicked
+        # here and again by the 10s timer — repaints and re-marks-dirty.
+        asyncio.ensure_future(_do())
+        return ActionResult(
+            ok=True,
+            message=(
+                f"{'Enabled' if enable else 'Disabled'} schedule "
+                f"{schedule.name!r}."
+            ),
+            data={
+                "schedule_id": schedule.schedule_id,
+                "name": schedule.name,
+                "enabled": enable,
+            },
+        )
+
+    def _act_reveal(self, params: dict[str, Any]) -> ActionResult:
+        kind = params.get("kind")
+        row_id = params.get("id")
+        if not isinstance(row_id, str) or not row_id.strip():
+            return ActionResult(
+                ok=False, message="'id' is required.",
+            )
+        tree = {
+            "schedule": self._schedules_tree,
+            "rule": self._rules_tree,
+            "execution": self._executions_tree,
+        }.get(kind if isinstance(kind, str) else "")
+        if tree is None:
+            return ActionResult(
+                ok=False,
+                message=(
+                    f"'kind' must be schedule | rule | execution, "
+                    f"got {kind!r}."
+                ),
+            )
+        row_id = row_id.strip()
+        for i in range(tree.topLevelItemCount()):
+            item = tree.topLevelItem(i)
+            if item.data(0, Qt.ItemDataRole.UserRole) == row_id:
+                tree.setCurrentItem(item)
+                tree.scrollToItem(item)
+                return ActionResult(
+                    ok=True,
+                    message=f"Revealed {kind} {row_id}.",
+                    data={"kind": kind, "id": row_id},
+                )
+        return ActionResult(
+            ok=False,
+            message=f"No {kind} row with id {row_id!r} in the current view.",
+        )
+
+    def _resolve_schedule(
+        self, selector: str,
+    ) -> tuple[Schedule | None, str | None]:
+        """Resolve a name or id-prefix to a unique cached schedule.
+
+        Forgiving, mirroring the CLI: an exact name match wins first,
+        then a unique schedule-id prefix. Returns ``(schedule, None)``
+        on success or ``(None, error)`` on miss/ambiguity.
+        """
+        by_name = [s for s in self._schedules if s.name == selector]
+        if len(by_name) == 1:
+            return by_name[0], None
+        if len(by_name) > 1:
+            return None, (
+                f"Ambiguous name {selector!r} matches "
+                f"{len(by_name)} schedules."
+            )
+        by_prefix = [
+            s for s in self._schedules
+            if s.schedule_id.startswith(selector)
+        ]
+        if len(by_prefix) == 1:
+            return by_prefix[0], None
+        if len(by_prefix) > 1:
+            return None, (
+                f"Ambiguous prefix {selector!r} matches "
+                f"{len(by_prefix)} schedules."
+            )
+        return None, f"No schedule matches {selector!r}."
+
+    def context_serialize(
+        self,
+        detail: Literal["summary", "full"] = "summary",
+        scope: str | None = None,
+        since: str | None = None,  # noqa: ARG002 — v0 ignores delta reads
+        budget_chars: int | None = None,
+    ) -> ContextNode:
+        """AccessKit-shaped tree over the three tables, from caches only.
+
+        Scopes: ``"schedules"`` / ``"rules"`` / ``"executions"`` return
+        just that pane; ``"execution:<id>"`` returns one execution's
+        full row (incl. metadata). ``None`` returns the whole tree.
+        """
+        if scope == "schedules":
+            return self._schedules_pane(full=detail == "full")
+        if scope == "rules":
+            return self._rules_pane(full=detail == "full")
+        if scope == "executions":
+            return self._executions_pane(full=detail == "full")
+        if isinstance(scope, str) and scope.startswith("execution:"):
+            exec_id = scope.split(":", 1)[1]
+            e = next(
+                (x for x in self._executions if x.execution_id == exec_id),
+                None,
+            )
+            if e is None:
+                return ContextNode(
+                    id=f"{self.context_id}:{scope}",
+                    role="pane",
+                    annotations={"execution_id": exec_id, "found": False},
+                )
+            return _execution_node(e, full=True)
+
+        # ── Whole-tree read ─────────────────────────────────────────
+        effective_budget = budget_chars if budget_chars is not None else (
+            DEFAULT_SUMMARY_BUDGET_CHARS
+            if detail == "summary"
+            else DEFAULT_FULL_BUDGET_CHARS
+        )
+        full = detail == "full"
+        root = ContextNode(
+            id=self.context_id,
+            role="pane",
+            label="Mission Control",
+            annotations=dict(self._counts),
+        )
+        sched_pane = self._schedules_pane(full=full)
+        rules_pane = self._rules_pane(full=full)
+        execs_pane = self._executions_pane(full=full)
+        root.children = [sched_pane, rules_pane, execs_pane]
+
+        if detail == "summary":
+            dropped = _compress_to_budget(
+                root, sched_pane, execs_pane, effective_budget,
+            )
+            if dropped:
+                root.annotations["truncated"] = True
+                root.annotations["dropped_rows"] = dropped
+        return root
+
+    def _schedules_pane(self, *, full: bool) -> ContextNode:
+        pane = ContextNode(
+            id=f"{self.context_id}:schedules",
+            role="pane",
+            label="Schedules",
+            annotations={"count": len(self._schedules)},
+        )
+        pane.children = [_schedule_node(s, full=full) for s in self._schedules]
+        return pane
+
+    def _rules_pane(self, *, full: bool) -> ContextNode:
+        pane = ContextNode(
+            id=f"{self.context_id}:rules",
+            role="pane",
+            label="Dispatch rules",
+            annotations={"count": len(self._rules)},
+        )
+        pane.children = [_rule_node(r, full=full) for r in self._rules]
+        return pane
+
+    def _executions_pane(self, *, full: bool) -> ContextNode:
+        pane = ContextNode(
+            id=f"{self.context_id}:executions",
+            role="pane",
+            label="Recent executions",
+            annotations={"count": len(self._executions)},
+        )
+        pane.children = [
+            _execution_node(e, full=full) for e in self._executions
+        ]
+        return pane
+
+
+# ---------------------------------------------------------------------------
+# ContextNode builders (module-level, Qt-free)
+# ---------------------------------------------------------------------------
+
+
+def _schedule_node(schedule: Schedule, *, full: bool) -> ContextNode:
+    annotations: dict[str, Any] = {
+        "expression": schedule.cron_expression,
+        "next_fire": _iso(schedule.next_fire_at),
+    }
+    if schedule.owner_agent:
+        annotations["owner"] = schedule.owner_agent
+    if full:
+        annotations["last_fired"] = _iso(schedule.last_fired_at)
+        annotations["source"] = _source_str(
+            schedule.source_type, schedule.source_instance,
+        )
+    return ContextNode(
+        id=schedule.schedule_id,
+        role="row",
+        label=schedule.name,
+        value="enabled" if schedule.enabled else "disabled",
+        annotations=annotations,
+    )
+
+
+def _rule_node(rule: DispatchRule, *, full: bool) -> ContextNode:
+    annotations: dict[str, Any] = {
+        "agent": rule.agent_id,
+        "priority": rule.priority,
+    }
+    if full and rule.notes:
+        annotations["notes"] = rule.notes
+    return ContextNode(
+        id=rule.rule_id,
+        role="row",
+        label=_rule_source(rule),
+        value="active" if rule.active else "inactive",
+        annotations=annotations,
+    )
+
+
+def _execution_node(execution: AgentExecution, *, full: bool) -> ContextNode:
+    annotations: dict[str, Any] = {
+        "started": _iso(execution.started_at),
+        "cost": round(float(execution.cost_incurred or 0.0), 4),
+    }
+    if execution.triggering_event_id:
+        annotations["trigger"] = execution.triggering_event_id[:8]
+    if full:
+        annotations["duration"] = _fmt_duration(
+            execution.started_at, execution.ended_at,
+        )
+        annotations["execution_id"] = execution.execution_id
+        if execution.metadata:
+            annotations["metadata"] = execution.metadata
+    return ContextNode(
+        id=execution.execution_id,
+        role="row",
+        label=execution.agent_id,
+        value=str(execution.status),
+        annotations=annotations,
+    )
+
+
+def _compress_to_budget(
+    root: ContextNode,
+    sched_pane: ContextNode,
+    execs_pane: ContextNode,
+    budget: int,
+) -> int:
+    """Trim the summary tree to fit ``budget`` chars. Compression order
+    (from the brief): drop old TERMINAL executions first (oldest last in
+    the newest-first list), then disabled schedules. Returns the number
+    of rows dropped."""
+    import json
+
+    def _size() -> int:
+        return len(json.dumps(root.to_dict()))
+
+    dropped = 0
+    # 1) Terminal executions, oldest first (they sit at the tail of the
+    #    newest-first cache, so pop from the end).
+    execs = execs_pane.children
+    i = len(execs) - 1
+    while _size() > budget and i >= 0:
+        if str(execs[i].value) in _TERMINAL_STATUSES:
+            del execs[i]
+            dropped += 1
+        i -= 1
+
+    # 2) Disabled schedules.
+    scheds = sched_pane.children
+    j = len(scheds) - 1
+    while _size() > budget and j >= 0:
+        if scheds[j].value == "disabled":
+            del scheds[j]
+            dropped += 1
+        j -= 1
+
+    return dropped
+
 
 # ---------------------------------------------------------------------------
 # Formatting helpers (module-level, Qt-free)
 # ---------------------------------------------------------------------------
+
+
+def _iso(dt: datetime | None) -> str:
+    return dt.isoformat() if dt is not None else ""
+
+
+def _source_str(source_type: Any, source_instance: str) -> str:
+    return f"{source_type}:{source_instance if source_instance else '*'}"
 
 
 def _fmt_dt(dt: datetime | None) -> str:
