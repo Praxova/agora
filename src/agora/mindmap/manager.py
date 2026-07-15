@@ -111,11 +111,19 @@ class MindMapManager:
     # ── Maps ──────────────────────────────────────────────────────────
 
     async def create_map(
-        self, title: str, *, now: datetime | None = None,
+        self,
+        title: str,
+        *,
+        map_id: str | None = None,
+        now: datetime | None = None,
     ) -> MindMap:
-        """Create a map and its single root node (same text as the title)."""
+        """Create a map and its single root node (same text as the title).
+
+        ``map_id`` may be supplied so a caller (e.g. the ContextProvider)
+        can know the id without awaiting — defaults to a fresh uuid.
+        """
         now = now or datetime.now(UTC)
-        map_id = str(uuid.uuid4())
+        map_id = map_id or str(uuid.uuid4())
         root_id = str(uuid.uuid4())
         await self.db.execute(
             """INSERT INTO mind_maps (map_id, title, created_at, updated_at, metadata)
@@ -255,6 +263,7 @@ class MindMapManager:
         text: str,
         position: int | None = None,
         *,
+        node_id: str | None = None,
         now: datetime | None = None,
     ) -> MindMapNode:
         """Add a child under ``parent_id``.
@@ -263,9 +272,12 @@ class MindMapManager:
         inserts there and renumbers the siblings at or after it. The
         insert + renumber run in one transaction so concurrent adds
         under the same parent don't collide.
+
+        ``node_id`` may be supplied so a caller can know the id without
+        awaiting — defaults to a fresh uuid.
         """
         now = now or datetime.now(UTC)
-        node_id = str(uuid.uuid4())
+        node_id = node_id or str(uuid.uuid4())
 
         if parent_id is None:
             raise ValueError(

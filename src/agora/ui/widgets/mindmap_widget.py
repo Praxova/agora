@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -41,10 +42,101 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from agora.ui_context.protocol import (
+    DEFAULT_FULL_BUDGET_CHARS,
+    DEFAULT_SUMMARY_BUDGET_CHARS,
+    ActionResult,
+    ActionSpec,
+    ContextNode,
+)
+from agora.ui_context.registry import get_registry
+
 if TYPE_CHECKING:
     from agora.mindmap.manager import MindMapManager
 
 logger = logging.getLogger(__name__)
+
+
+def _node_to_context(node: dict[str, Any], *, include_notes: bool) -> ContextNode:
+    """Build a ``tree_item`` ContextNode for ``node`` and its subtree.
+
+    ``has_notes`` is always annotated; the notes text itself is included
+    only when ``include_notes`` (full reads + single-node/subtree scopes).
+    """
+    annotations: dict[str, Any] = {}
+    if node.get("notes"):
+        annotations["has_notes"] = True
+        if include_notes:
+            annotations["notes"] = node["notes"]
+    cn = ContextNode(
+        id=node["id"], role="tree_item",
+        label=node.get("text", ""), annotations=annotations,
+    )
+    cn.children = [
+        _node_to_context(c, include_notes=include_notes)
+        for c in node.get("children", [])
+    ]
+    return cn
+
+
+def _single_node(node: dict[str, Any]) -> ContextNode:
+    """One node, no children — notes verbatim (the ``node:<id>`` scope)."""
+    annotations: dict[str, Any] = {}
+    if node.get("notes"):
+        annotations["notes"] = node["notes"]
+    child_count = len(node.get("children", []))
+    if child_count:
+        annotations["child_count"] = child_count
+    return ContextNode(
+        id=node["id"], role="tree_item",
+        label=node.get("text", ""), annotations=annotations,
+    )
+
+
+def _collapse_to_budget(root: ContextNode, budget: int) -> int:
+    """Collapse the DEEPEST subtrees first until the tree fits ``budget``.
+
+    A collapsed parent loses its children and gains ``annotations
+    ["collapsed"] = <descendant count>`` so the reader knows how much is
+    hidden. Returns the number of parents collapsed. Deepest-first keeps
+    the top-level structure legible when space is tight.
+    """
+    import json
+
+    def _size() -> int:
+        return len(json.dumps(root.to_dict()))
+
+    def _deepest_collapsible(node: ContextNode, depth: int):
+        """Return (node, depth) for the deepest node that still has
+        children, or None."""
+        best = (node, depth) if node.children else None
+        for c in node.children:
+            cand = _deepest_collapsible(c, depth + 1)
+            if cand is not None and (best is None or cand[1] > best[1]):
+                best = cand
+        return best
+
+    collapsed = 0
+    while _size() > budget:
+        target = _deepest_collapsible(root, 0)
+        if target is None or target[0] is root and not root.children:
+            break
+        node = target[0]
+        if not node.children:
+            break
+
+        def _count(n: ContextNode) -> int:
+            return len(n.children) + sum(_count(c) for c in n.children)
+
+        hidden = _count(node)
+        node.children = []
+        node.annotations["collapsed"] = hidden
+        collapsed += 1
+        # Safety: if we've collapsed everything down to the root and are
+        # still over budget, stop rather than loop forever.
+        if node is root:
+            break
+    return collapsed
 
 
 def flatten_tree(tree: dict[str, Any]) -> tuple[list[dict], list[dict]]:
@@ -238,6 +330,9 @@ class MindMapWidget(QWidget):
         self._last_tree: dict[str, Any] | None = None
         self._selected_node_id: str | None = None
         self._last_updated_at: Any = None
+        # (title, map_id) pairs cached so the provider's switch_map can
+        # resolve names synchronously against what the user sees.
+        self._maps: list[tuple[str, str]] = []
 
         self._build_ui()
         self._start_refresh_timer()
@@ -351,6 +446,7 @@ class MindMapWidget(QWidget):
         for m in maps:
             self._map_combo.addItem(m.title, m.map_id)
         self._map_combo.blockSignals(False)
+        self._maps = [(m.title, m.map_id) for m in maps]
         if maps and self._map_id is None:
             self._map_id = maps[0].map_id
             self._map_title = maps[0].title
@@ -557,10 +653,347 @@ class MindMapWidget(QWidget):
 
         return _search(self._last_tree, None)
 
-    # ── UI-context registration hooks (fully wired in Unit 5) ─────────
+    # ── UI-context registration ───────────────────────────────────────
 
     def _register_provider(self) -> None:
-        """Overridden in Unit 5 to register with the context registry."""
+        """Register with the process context registry (idempotent). Done
+        after the first successful load so the manifest describe-line is
+        meaningful from the start."""
+        if self._registered:
+            return
+        get_registry().register(self)
+        self.destroyed.connect(
+            lambda _: get_registry().unregister(self.context_id),
+        )
+        self._registered = True
 
     def _mark_dirty(self) -> None:
-        """Overridden in Unit 5 to mark the provider dirty."""
+        if self._registered:
+            get_registry().mark_dirty(self.context_id)
+
+    # ── Cache helpers for the provider (read _last_tree, never the DB) ─
+
+    def _cache_parent_of(self, node_id: str) -> str | None:
+        if self._last_tree is None:
+            return None
+
+        def _search(node, parent):
+            if node["id"] == node_id:
+                return (True, parent)
+            for c in node.get("children", []):
+                hit, p = _search(c, node["id"])
+                if hit:
+                    return (True, p)
+            return (False, None)
+
+        _hit, parent = _search(self._last_tree, None)
+        return parent
+
+    def _cache_ancestors(self, node_id: str) -> set[str]:
+        """Ids on the path from ``node_id`` up to (and including) the
+        root, exclusive of ``node_id`` itself."""
+        ancestors: set[str] = set()
+        cur = self._cache_parent_of(node_id)
+        while cur is not None:
+            ancestors.add(cur)
+            cur = self._cache_parent_of(cur)
+        return ancestors
+
+    def _cache_subtree_count(self, node_id: str) -> int:
+        node = self._find_node(node_id)
+        if node is None:
+            return 0
+
+        def _count(n) -> int:
+            return 1 + sum(_count(c) for c in n.get("children", []))
+
+        return _count(node)
+
+    # ── ContextProvider #3 ────────────────────────────────────────────
+
+    def context_describe(self) -> str:
+        n = self._cache_subtree_count(self._last_tree["id"]) \
+            if self._last_tree else 0
+        sel = "none"
+        if self._selected_node_id:
+            node = self._find_node(self._selected_node_id)
+            if node:
+                sel = node.get("text", "none")
+        title = self._map_title or "untitled"
+        return f"Mind map — '{title}': {n} nodes, selection={sel}"
+
+    def context_actions(self) -> list[ActionSpec]:
+        s = {"type": "string"}
+        return [
+            ActionSpec(name="add_node", description=(
+                "Add a child node. Returns the new node_id."), params={
+                "parent_id": s, "text": s,
+                "position": {"type": "integer"}}),
+            ActionSpec(name="rename_node", description="Change a node's text.",
+                       params={"node_id": s, "text": s}),
+            ActionSpec(name="set_notes", description="Set a node's notes.",
+                       params={"node_id": s, "notes": s}),
+            ActionSpec(name="move_node", description=(
+                "Reparent a node (cycle/root-move rejected)."), params={
+                "node_id": s, "new_parent_id": s,
+                "position": {"type": "integer"}}),
+            ActionSpec(name="delete_node", description=(
+                "Delete a node. With children, requires force:true; "
+                "otherwise returns the subtree count."), params={
+                "node_id": s, "force": {"type": "boolean"}}),
+            ActionSpec(name="reveal", description="Focus+select a node on canvas.",
+                       params={"node_id": s}),
+            ActionSpec(name="create_map", description=(
+                "Create a new map. Returns the new map_id."),
+                params={"title": s}),
+            ActionSpec(name="switch_map", description=(
+                "Switch the active map by title or id."),
+                params={"map": s}),
+        ]
+
+    def context_act(
+        self, action: str, params: dict[str, Any],
+    ) -> ActionResult:
+        handler = {
+            "add_node": self._act_add_node,
+            "rename_node": self._act_rename_node,
+            "set_notes": self._act_set_notes,
+            "move_node": self._act_move_node,
+            "delete_node": self._act_delete_node,
+            "reveal": self._act_reveal,
+            "create_map": self._act_create_map,
+            "switch_map": self._act_switch_map,
+        }.get(action)
+        if handler is None:
+            return ActionResult(
+                ok=False, message=f"Unknown action {action!r}.",
+            )
+        return handler(params)
+
+    def _schedule(self, coro) -> None:
+        """Fire a manager coroutine then reload the canvas. Runs on the
+        Qt loop (we're inside a marshaled slot, which the loop executes)
+        — the same ensure_future pattern the widget's own handlers use."""
+        async def _run():
+            try:
+                await coro
+                await self._reload(force=True)
+            except Exception:
+                logger.exception("mindmap: provider action failed")
+        asyncio.ensure_future(_run())
+
+    def _require_map(self) -> str | None:
+        return self._map_id
+
+    def _act_add_node(self, params: dict[str, Any]) -> ActionResult:
+        if self._map_id is None:
+            return ActionResult(ok=False, message="No map is loaded.")
+        parent_id = params.get("parent_id")
+        text = params.get("text")
+        if not isinstance(parent_id, str) or self._find_node(parent_id) is None:
+            return ActionResult(
+                ok=False, message=f"Unknown parent_id {parent_id!r}.")
+        if not isinstance(text, str) or not text.strip():
+            return ActionResult(ok=False, message="'text' is required.")
+        position = params.get("position")
+        new_id = str(uuid.uuid4())
+        self._schedule(self._manager.add_node(
+            self._map_id, parent_id, text.strip(),
+            position if isinstance(position, int) else None,
+            node_id=new_id,
+        ))
+        return ActionResult(
+            ok=True, message=f"Added node under {parent_id}.",
+            data={"node_id": new_id},
+        )
+
+    def _act_rename_node(self, params: dict[str, Any]) -> ActionResult:
+        node_id = params.get("node_id")
+        text = params.get("text")
+        if not isinstance(node_id, str) or self._find_node(node_id) is None:
+            return ActionResult(ok=False, message=f"Unknown node_id {node_id!r}.")
+        if not isinstance(text, str) or not text.strip():
+            return ActionResult(ok=False, message="'text' is required.")
+        self._schedule(self._manager.update_node(node_id, text=text.strip()))
+        return ActionResult(ok=True, message=f"Renamed {node_id}.")
+
+    def _act_set_notes(self, params: dict[str, Any]) -> ActionResult:
+        node_id = params.get("node_id")
+        notes = params.get("notes", "")
+        if not isinstance(node_id, str) or self._find_node(node_id) is None:
+            return ActionResult(ok=False, message=f"Unknown node_id {node_id!r}.")
+        self._schedule(self._manager.update_node(
+            node_id, notes=str(notes)))
+        return ActionResult(ok=True, message=f"Set notes on {node_id}.")
+
+    def _act_move_node(self, params: dict[str, Any]) -> ActionResult:
+        node_id = params.get("node_id")
+        new_parent = params.get("new_parent_id")
+        if not isinstance(node_id, str) or self._find_node(node_id) is None:
+            return ActionResult(ok=False, message=f"Unknown node_id {node_id!r}.")
+        if not isinstance(new_parent, str) or self._find_node(new_parent) is None:
+            return ActionResult(
+                ok=False, message=f"Unknown new_parent_id {new_parent!r}.")
+        # Synchronous validation against the cache (the manager repeats
+        # these under a transaction, but surfacing them here is the UX).
+        if self._cache_parent_of(node_id) is None:
+            return ActionResult(ok=False, message="The root node cannot be moved.")
+        if new_parent == node_id:
+            return ActionResult(ok=False, message="A node cannot move under itself.")
+        if node_id in self._cache_ancestors(new_parent) or new_parent == node_id:
+            return ActionResult(
+                ok=False,
+                message="Cannot move a node under one of its own descendants.")
+        position = params.get("position")
+        self._schedule(self._manager.move_node(
+            node_id, new_parent,
+            position if isinstance(position, int) else None))
+        return ActionResult(ok=True, message=f"Moved {node_id} under {new_parent}.")
+
+    def _act_delete_node(self, params: dict[str, Any]) -> ActionResult:
+        node_id = params.get("node_id")
+        if not isinstance(node_id, str) or self._find_node(node_id) is None:
+            return ActionResult(ok=False, message=f"Unknown node_id {node_id!r}.")
+        if self._cache_parent_of(node_id) is None:
+            return ActionResult(
+                ok=False,
+                message="The root node cannot be deleted; use delete_map.")
+        count = self._cache_subtree_count(node_id)
+        force = bool(params.get("force", False))
+        if count > 1 and not force:
+            return ActionResult(
+                ok=False,
+                message=(
+                    f"Node has {count - 1} descendant(s); pass force:true "
+                    f"to delete the whole subtree ({count} nodes)."))
+        if self._selected_node_id == node_id:
+            self._selected_node_id = None
+        self._schedule(self._manager.delete_node(node_id))
+        return ActionResult(
+            ok=True, message=f"Deleted {node_id} ({count} node(s)).")
+
+    def _act_reveal(self, params: dict[str, Any]) -> ActionResult:
+        node_id = params.get("node_id")
+        if not isinstance(node_id, str) or self._find_node(node_id) is None:
+            return ActionResult(ok=False, message=f"Unknown node_id {node_id!r}.")
+        self._bridge.revealNode.emit(node_id)
+        self._selected_node_id = node_id
+        self._mark_dirty()
+        return ActionResult(ok=True, message=f"Revealed {node_id}.")
+
+    def _act_create_map(self, params: dict[str, Any]) -> ActionResult:
+        title = params.get("title")
+        if not isinstance(title, str) or not title.strip():
+            return ActionResult(ok=False, message="'title' is required.")
+        new_map_id = str(uuid.uuid4())
+
+        async def _run():
+            await self._manager.create_map(title.strip(), map_id=new_map_id)
+            self._map_id = new_map_id
+            self._last_updated_at = None
+            await self._load_maps()
+            idx = self._map_combo.findData(new_map_id)
+            if idx >= 0:
+                self._map_combo.setCurrentIndex(idx)
+            await self._reload(force=True)
+        asyncio.ensure_future(_run())
+        return ActionResult(
+            ok=True, message=f"Created map {title!r}.",
+            data={"map_id": new_map_id})
+
+    def _act_switch_map(self, params: dict[str, Any]) -> ActionResult:
+        selector = params.get("map")
+        if not isinstance(selector, str) or not selector.strip():
+            return ActionResult(ok=False, message="'map' is required.")
+        selector = selector.strip()
+        # Name-first resolution against the cached map list.
+        target = None
+        for title, map_id in self._maps:
+            if title == selector:
+                target = map_id
+                break
+        if target is None:
+            for title, map_id in self._maps:
+                if map_id.startswith(selector):
+                    target = map_id
+                    break
+        if target is None:
+            return ActionResult(
+                ok=False, message=f"No map matches {selector!r}.")
+        self._map_id = target
+        self._selected_node_id = None
+        self._last_updated_at = None
+        asyncio.ensure_future(self._reload(force=True))
+        idx = self._map_combo.findData(target)
+        if idx >= 0:
+            self._map_combo.setCurrentIndex(idx)
+        return ActionResult(
+            ok=True, message=f"Switched to map {selector!r}.",
+            data={"map_id": target})
+
+    def context_serialize(
+        self,
+        detail: str = "summary",
+        scope: str | None = None,
+        since: str | None = None,  # noqa: ARG002 — v0 ignores delta reads
+        budget_chars: int | None = None,
+    ) -> ContextNode:
+        """Indented-outline tree from the cached map — the strongest
+        serialize-don't-screenshot case in the GUI.
+
+        Scopes: ``"subtree:<node_id>"`` (that node + descendants),
+        ``"node:<id>"`` (single node incl. notes verbatim),
+        ``"selection"`` (the selected node's subtree).
+        """
+        if self._last_tree is None:
+            return ContextNode(
+                id=self.context_id, role="pane",
+                label="Mind map", annotations={"loading": True})
+
+        if isinstance(scope, str) and scope.startswith("subtree:"):
+            nid = scope.split(":", 1)[1]
+            node = self._find_node(nid)
+            if node is None:
+                return ContextNode(
+                    id=f"{self.context_id}:{scope}", role="pane",
+                    annotations={"node_id": nid, "found": False})
+            return _node_to_context(node, include_notes=True)
+
+        if isinstance(scope, str) and scope.startswith("node:"):
+            nid = scope.split(":", 1)[1]
+            node = self._find_node(nid)
+            if node is None:
+                return ContextNode(
+                    id=f"{self.context_id}:{scope}", role="pane",
+                    annotations={"node_id": nid, "found": False})
+            return _single_node(node)
+
+        if scope == "selection":
+            if self._selected_node_id is None:
+                return ContextNode(
+                    id=f"{self.context_id}:selection", role="pane",
+                    annotations={"selection": None})
+            node = self._find_node(self._selected_node_id)
+            if node is None:
+                return ContextNode(
+                    id=f"{self.context_id}:selection", role="pane",
+                    annotations={"selection": self._selected_node_id,
+                                 "found": False})
+            return _node_to_context(node, include_notes=True)
+
+        # Whole tree.
+        budget = budget_chars if budget_chars is not None else (
+            DEFAULT_SUMMARY_BUDGET_CHARS if detail == "summary"
+            else DEFAULT_FULL_BUDGET_CHARS)
+        root = _node_to_context(
+            self._last_tree, include_notes=detail == "full")
+        root.annotations["title"] = self._map_title
+        root.annotations["node_count"] = self._cache_subtree_count(
+            self._last_tree["id"])
+        if self._selected_node_id:
+            root.annotations["selection"] = self._selected_node_id
+        if detail == "summary":
+            collapsed = _collapse_to_budget(root, budget)
+            if collapsed:
+                root.annotations["truncated"] = True
+        return root
