@@ -52,6 +52,7 @@ from agora.ui.widgets.escalation_panel import EscalationPanel
 from agora.ui.widgets.hybrid_panel import HybridPanel
 from agora.ui.widgets.mcp_dashboard import MCPDashboard
 from agora.ui.widgets.mcp_registry_panel import MCPRegistryPanel
+from agora.ui.widgets.mindmap_widget import MindMapWidget
 from agora.ui.widgets.mission_control import MissionControl
 from agora.ui.widgets.pm_dashboard_widget import PMDashboardWidget
 from agora.ui.widgets.triage_review_panel import TriageReviewPanel
@@ -125,6 +126,7 @@ class MainWindow(QMainWindow):
         self._usage_status: UsageStatusWidget | None = None
         self._pm_dashboard: PMDashboardWidget | None = None
         self._mission_control: MissionControl | None = None
+        self._mindmap: MindMapWidget | None = None
         self._hybrid_panel: HybridPanel | None = None
         self._config_manager: ConfigManager | None = None
 
@@ -274,6 +276,14 @@ class MainWindow(QMainWindow):
         )
         mission_action.triggered.connect(self._toggle_mission_control)
         toolbar.addAction(mission_action)
+
+        # Mind Map (brainstorm canvas)
+        mindmap_action = QAction("🧠 Mind Map", self)
+        mindmap_action.setToolTip(
+            "Brainstorm mind map — vis-network canvas (Freeplane import)"
+        )
+        mindmap_action.triggered.connect(self._toggle_mindmap)
+        toolbar.addAction(mindmap_action)
 
         # Hybrid Execution Panel
         hybrid_action = QAction("⚡ Hybrid", self)
@@ -1341,6 +1351,27 @@ class MainWindow(QMainWindow):
         self._content_stack.setCurrentWidget(self._mission_control)
         self._status_bar.showMessage("Mission Control", 3000)
 
+    def _toggle_mindmap(self) -> None:
+        """Show or hide the Mind Map brainstorm canvas.
+
+        Lazily constructs the widget + a MindMapManager on first use,
+        mirroring the Mission Control site.
+        """
+        if self._mindmap is not None:
+            if self._content_stack.currentWidget() == self._mindmap:
+                self._return_to_active_agent()
+                return
+
+        if self._mindmap is None:
+            from agora.mindmap.manager import MindMapManager
+            self._mindmap = MindMapWidget(
+                manager=MindMapManager(self._db),
+            )
+            self._content_stack.addWidget(self._mindmap)
+
+        self._content_stack.setCurrentWidget(self._mindmap)
+        self._status_bar.showMessage("Mind Map", 3000)
+
     def _toggle_hybrid_panel(self) -> None:
         """Show or hide the hybrid execution status panel (Ctrl+Y)."""
         if self._hybrid_panel is not None:
@@ -1824,6 +1855,8 @@ class MainWindow(QMainWindow):
                 self._hybrid_panel.stop()
             if self._mission_control:
                 self._mission_control.stop()
+            if self._mindmap:
+                self._mindmap.stop()
             if hasattr(self, "_unread_timer"):
                 self._unread_timer.stop()
             # (Provider _health_timer was removed when polling was
