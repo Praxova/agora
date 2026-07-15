@@ -52,6 +52,7 @@ from agora.ui.widgets.escalation_panel import EscalationPanel
 from agora.ui.widgets.hybrid_panel import HybridPanel
 from agora.ui.widgets.mcp_dashboard import MCPDashboard
 from agora.ui.widgets.mcp_registry_panel import MCPRegistryPanel
+from agora.ui.widgets.mission_control import MissionControl
 from agora.ui.widgets.pm_dashboard_widget import PMDashboardWidget
 from agora.ui.widgets.triage_review_panel import TriageReviewPanel
 from agora.ui.widgets.usage_panel import UsagePanel, UsageStatusWidget
@@ -123,6 +124,7 @@ class MainWindow(QMainWindow):
         self._usage_panel: UsagePanel | None = None
         self._usage_status: UsageStatusWidget | None = None
         self._pm_dashboard: PMDashboardWidget | None = None
+        self._mission_control: MissionControl | None = None
         self._hybrid_panel: HybridPanel | None = None
         self._config_manager: ConfigManager | None = None
 
@@ -264,6 +266,14 @@ class MainWindow(QMainWindow):
         pm_action.setToolTip("Project management dashboard — Gantt & Mind Map (Ctrl+G)")
         pm_action.triggered.connect(self._toggle_pm_dashboard)
         toolbar.addAction(pm_action)
+
+        # Mission Control (daemon ops surface)
+        mission_action = QAction("🛰️ Mission", self)
+        mission_action.setToolTip(
+            "Mission Control — schedules, dispatch rules, executions"
+        )
+        mission_action.triggered.connect(self._toggle_mission_control)
+        toolbar.addAction(mission_action)
 
         # Hybrid Execution Panel
         hybrid_action = QAction("⚡ Hybrid", self)
@@ -1294,6 +1304,43 @@ class MainWindow(QMainWindow):
         self._content_stack.setCurrentWidget(self._pm_dashboard)
         self._status_bar.showMessage("PM Dashboard", 3000)
 
+    def _toggle_mission_control(self) -> None:
+        """Show or hide Mission Control — the daemon ops surface.
+
+        Lazily constructs the panel + its db-backed managers on first
+        use, mirroring the MCPDashboard site. The escalation/triage jump
+        affordances are wired to the existing toggle methods so the
+        header counts raise the panels that own those workflows. The
+        notification manager is passed through only when the
+        notification subsystem is enabled (else those counts render —).
+        """
+        if self._mission_control is not None:
+            if self._content_stack.currentWidget() == self._mission_control:
+                self._return_to_active_agent()
+                return
+
+        if self._mission_control is None:
+            from agora.core.agent_executions import AgentExecutionManager
+            from agora.core.dispatch_rules import DispatchRuleManager
+            from agora.core.schedules import ScheduleManager
+            from agora.core.triage_review import TriageReviewManager
+
+            self._mission_control = MissionControl(
+                schedule_manager=ScheduleManager(self._db),
+                dispatch_rule_manager=DispatchRuleManager(self._db),
+                execution_manager=AgentExecutionManager(self._db),
+                notification_manager=getattr(
+                    self._orchestrator, "notification_manager", None,
+                ),
+                triage_review_manager=TriageReviewManager(self._db),
+                on_open_escalations=self._toggle_escalation_panel,
+                on_open_triage=self._toggle_triage_review,
+            )
+            self._content_stack.addWidget(self._mission_control)
+
+        self._content_stack.setCurrentWidget(self._mission_control)
+        self._status_bar.showMessage("Mission Control", 3000)
+
     def _toggle_hybrid_panel(self) -> None:
         """Show or hide the hybrid execution status panel (Ctrl+Y)."""
         if self._hybrid_panel is not None:
@@ -1775,6 +1822,8 @@ class MainWindow(QMainWindow):
                 self._usage_status.stop()
             if self._hybrid_panel:
                 self._hybrid_panel.stop()
+            if self._mission_control:
+                self._mission_control.stop()
             if hasattr(self, "_unread_timer"):
                 self._unread_timer.stop()
             # (Provider _health_timer was removed when polling was
