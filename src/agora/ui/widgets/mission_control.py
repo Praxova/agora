@@ -22,10 +22,13 @@ NOTIFY-driven live updates are explicitly later.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from PySide6.QtCore import Qt, QTimer
@@ -63,6 +66,95 @@ logger = logging.getLogger(__name__)
 _TERMINAL_STATUSES: frozenset[str] = frozenset({
     "completed", "completed_with_handoff", "cancelled",
 })
+
+# Shadow-corpus (gate-2 training data) — env override + default path.
+CORPUS_PATH_ENV_VAR = "AGORA_KERUX_CORPUS_PATH"
+DEFAULT_CORPUS_PATH = "/home/alton/projects/kerux/data/decision_log.jsonl"
+
+# The gate-2 verdicts that count toward the LOCAL/ESCALATE split. Other
+# gate-2 verdicts (if any) are ignored in the ratio but still counted in
+# total_gate2.
+_GATE2_LOCAL = "LOCAL"
+_GATE2_ESCALATE = "ESCALATE"
+
+
+def resolve_corpus_path() -> str:
+    """The decision-log path — env override or the default kerux path."""
+    return os.environ.get(CORPUS_PATH_ENV_VAR, "").strip() or DEFAULT_CORPUS_PATH
+
+
+def parse_decision_corpus(
+    path: str | Path,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Parse Kerux's gate-decision JSONL into a small summary.
+
+    The operational trigger for gate training made visible: an agent
+    reading Mission Control can answer "do we have enough labeled turns
+    to train yet?" (~500–1000 is the ruled threshold).
+
+    Returns a dict with:
+      - ``total_gate2``: gate-2 (classifier) decisions — the count that
+        matters for the training trigger.
+      - ``shadow_rows``: records tagged ``mode == "shadow"``.
+      - ``local_pct`` / ``escalate_pct``: would-be verdict split over
+        gate-2 decisions whose verdict is LOCAL or ESCALATE.
+      - ``turns_24h``: gate-2 decisions within the last 24 hours.
+
+    Returns ``None`` when the file is missing or unreadable — the card
+    renders "corpus: n/a", never an error. Malformed lines are skipped.
+    """
+    p = Path(path)
+    now = now or datetime.now(UTC)
+    day_ago_ts = now.timestamp() - 24 * 3600
+
+    try:
+        raw = p.read_text()
+    except OSError:
+        return None
+
+    total_gate2 = 0
+    shadow_rows = 0
+    local = 0
+    escalate = 0
+    turns_24h = 0
+
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("mode") == "shadow":
+            shadow_rows += 1
+        if rec.get("kind") != "decision" or rec.get("gate") != "gate2":
+            continue
+        total_gate2 += 1
+        verdict = rec.get("verdict")
+        if verdict == _GATE2_LOCAL:
+            local += 1
+        elif verdict == _GATE2_ESCALATE:
+            escalate += 1
+        ts = rec.get("ts")
+        if isinstance(ts, (int, float)) and ts >= day_ago_ts:
+            turns_24h += 1
+
+    decided = local + escalate
+    local_pct = (100.0 * local / decided) if decided else 0.0
+    escalate_pct = (100.0 * escalate / decided) if decided else 0.0
+
+    return {
+        "total_gate2": total_gate2,
+        "shadow_rows": shadow_rows,
+        "local_pct": round(local_pct, 1),
+        "escalate_pct": round(escalate_pct, 1),
+        "turns_24h": turns_24h,
+    }
 
 
 # Execution statuses that count as failures in the header strip. Cancelled
@@ -108,6 +200,7 @@ class MissionControlSnapshot:
     rules: list = field(default_factory=list)
     executions: list = field(default_factory=list)
     counts: dict[str, Any] = field(default_factory=dict)
+    shadow_corpus: dict[str, Any] | None = None
 
 
 def summarize_executions(
@@ -169,6 +262,7 @@ class MissionControl(QWidget):
         triage_review_manager: Any = None,
         on_open_escalations: Callable[[], None] | None = None,
         on_open_triage: Callable[[], None] | None = None,
+        corpus_path: str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -179,6 +273,7 @@ class MissionControl(QWidget):
         self._triage_review_manager = triage_review_manager
         self._on_open_escalations = on_open_escalations
         self._on_open_triage = on_open_triage
+        self._corpus_path = corpus_path or resolve_corpus_path()
 
         # ── State caches — the tables AND the provider (Unit 3) read
         # these; refresh writes them. "What the screen shows" lives
@@ -187,6 +282,10 @@ class MissionControl(QWidget):
         self._rules: list[DispatchRule] = []
         self._executions: list[AgentExecution] = []
         self._counts: dict[str, Any] = {}
+        # Shadow-corpus (Unit 4): parsed summary + mtime for caching so a
+        # 10s refresh only re-parses when the log actually grew.
+        self._shadow_corpus: dict[str, Any] | None = None
+        self._corpus_mtime: float | None = None
 
         self._build_ui()
         self._start_refresh_timer()
@@ -245,6 +344,14 @@ class MissionControl(QWidget):
         header_layout.addWidget(self._open_triage_btn)
 
         header_layout.addStretch()
+
+        # Shadow-corpus card (Unit 4) — gate-2 training data at a glance.
+        self._count_corpus = self._make_count_label()
+        self._count_corpus.setToolTip(
+            "Kerux gate-2 decision corpus — the training trigger "
+            "(~500–1000 labeled turns)."
+        )
+        header_layout.addWidget(self._count_corpus)
 
         self._refresh_btn = QPushButton("🔄 Refresh")
         self._refresh_btn.setFixedHeight(24)
@@ -344,6 +451,7 @@ class MissionControl(QWidget):
 
         escalations_open = await self._count_escalations_open()
         triage_pending = await self._count_triage_pending()
+        shadow_corpus = self._load_corpus(now=now)
 
         counts = {
             "active_execs": active,
@@ -359,7 +467,26 @@ class MissionControl(QWidget):
             rules=rules,
             executions=executions,
             counts=counts,
+            shadow_corpus=shadow_corpus,
         )
+
+    def _load_corpus(
+        self, *, now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Parse the gate-2 corpus, re-parsing only when its mtime
+        changed. Runs in the async load path (off the Qt paint). A
+        missing / unreadable file yields ``None`` — the card shows n/a.
+        """
+        try:
+            mtime = os.stat(self._corpus_path).st_mtime
+        except OSError:
+            self._corpus_mtime = None
+            return None
+        if mtime == self._corpus_mtime and self._shadow_corpus is not None:
+            return self._shadow_corpus
+        summary = parse_decision_corpus(self._corpus_path, now=now)
+        self._corpus_mtime = mtime
+        return summary
 
     async def _count_escalations_open(self) -> int | None:
         """Unresolved escalations via the notification manager, or None
@@ -403,6 +530,7 @@ class MissionControl(QWidget):
         self._rules = snap.rules
         self._executions = snap.executions
         self._counts = snap.counts
+        self._shadow_corpus = snap.shadow_corpus
         self._apply_snapshot()
         # Provider #2: the manifest describe-line + any focused read now
         # reflect the fresh snapshot.
@@ -438,6 +566,7 @@ class MissionControl(QWidget):
         self._open_triage_btn.setEnabled(
             self._on_open_triage is not None and tri is not None
         )
+        self._count_corpus.setText(_corpus_label(self._shadow_corpus))
 
     def _apply_schedules(self) -> None:
         tree = self._schedules_tree
@@ -784,6 +913,10 @@ class MissionControl(QWidget):
             label="Mission Control",
             annotations=dict(self._counts),
         )
+        # Shadow-corpus (Unit 4): surface the gate-2 training numbers so
+        # an agent reading MC can answer "enough data to train yet?".
+        if self._shadow_corpus is not None:
+            root.annotations["shadow_corpus"] = self._shadow_corpus
         sched_pane = self._schedules_pane(full=full)
         rules_pane = self._rules_pane(full=full)
         execs_pane = self._executions_pane(full=full)
@@ -937,6 +1070,19 @@ def _compress_to_budget(
 # ---------------------------------------------------------------------------
 # Formatting helpers (module-level, Qt-free)
 # ---------------------------------------------------------------------------
+
+
+def _corpus_label(summary: dict[str, Any] | None) -> str:
+    """Header text for the shadow-corpus card. ``None`` → n/a."""
+    if summary is None:
+        return "corpus: n/a"
+    return (
+        f"corpus: {summary['total_gate2']} gate-2 "
+        f"({summary['shadow_rows']} shadow, "
+        f"{summary['local_pct']:.0f}% local / "
+        f"{summary['escalate_pct']:.0f}% escalate, "
+        f"{summary['turns_24h']} in 24h)"
+    )
 
 
 def _iso(dt: datetime | None) -> str:
