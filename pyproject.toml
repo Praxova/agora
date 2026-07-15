@@ -48,6 +48,7 @@ dev = [
 agora = "agora.cli.main:cli"
 agora-admin-mcp = "agora.mcp.admin_server:main"
 agora-pm-mcp = "agora.pm.mcp_server:main"
+agora-mindmap-mcp = "agora.mindmap.mcp_server:main"
 agora-hybrid-bridge = "agora.hybrid.bridge:main"
 
 [project.gui-scripts]

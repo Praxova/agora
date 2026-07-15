@@ -185,6 +185,46 @@ schedule-id prefix. The shadow-corpus path is overridable:
 export AGORA_KERUX_CORPUS_PATH=/path/to/decision_log.jsonl
 ```
 
+### Mind Map (brainstorm canvas)
+
+A Postgres-backed brainstorm mind map, rendered in the GUI as a
+vis-network tree (toolbar: 🧠 Mind Map) and readable + **writable** by
+the model. The DB is the single source of truth; the canvas is a view;
+every consumer — GUI, ContextProvider, MCP — funnels through one
+`MindMapManager`. Freeplane `.mm` files import in place (icons / styles
+/ clouds / arrowlinks are dropped but counted, and reported after
+import). Editing is Freeplane muscle memory: double-click renames, Tab
+adds a child, Enter a sibling, Del deletes (with a subtree-count
+confirm).
+
+It is **ContextProvider #3** (`context_id = "mindmap"`): `ui_read_panel
+mindmap` returns an indented outline; the action vocabulary
+(`add_node`, `rename_node`, `set_notes`, `move_node`, `delete_node`,
+`reveal`, `create_map`, `switch_map`) drives the rich write path over
+`agora-ui`.
+
+**Voice-driven brainstorming (before mcp_http lands):** a stdio MCP
+server exposes the same write vocabulary (minus `reveal`) directly on
+the DB, so a bound agent can edit the map from a spoken, escalated
+request today. Add it to the agent's MCP config:
+
+```json
+{
+  "mcpServers": {
+    "agora-mindmap": {
+      "command": "agora-mindmap-mcp",
+      "env": {"AGORA_DATABASE_URL": "postgresql://agora:agora_dev@localhost:5433/agora"}
+    }
+  }
+}
+```
+
+Its tools: `list_maps`, `get_outline(map, subtree_of=None)` (indented
+text — the node ids in `[brackets]` are what the write tools take),
+`add_node`, `rename_node`, `set_notes`, `move_node`,
+`delete_node(force)`, `create_map`. External edits surface on the open
+canvas within the widget's 5 s refresh (no LISTEN/NOTIFY in v0).
+
 ## Project Structure
 
 ```
