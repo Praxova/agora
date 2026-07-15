@@ -144,6 +144,39 @@ class AgentExecutionManager:
         )
         return [self._row_to_execution(r) for r in rows]
 
+    async def list_recent(
+        self,
+        *,
+        limit: int = 50,
+        agent_id: str | None = None,
+    ) -> list[AgentExecution]:
+        """Most recent executions, newest first, optionally per-agent.
+
+        Read-only view for Mission Control's executions table. Orders
+        by ``started_at DESC`` so the freshest wake-ups surface first;
+        ``agent_id`` narrows to a single agent when given.
+        """
+        if agent_id is not None:
+            rows = await self._db.fetch(
+                """
+                SELECT * FROM agent_executions
+                WHERE agent_id = $1
+                ORDER BY started_at DESC
+                LIMIT $2
+                """,
+                agent_id, limit,
+            )
+        else:
+            rows = await self._db.fetch(
+                """
+                SELECT * FROM agent_executions
+                ORDER BY started_at DESC
+                LIMIT $1
+                """,
+                limit,
+            )
+        return [self._row_to_execution(r) for r in rows]
+
     async def count_active(self) -> int:
         """Number of executions with ended_at IS NULL (MAX_ACTIVE gate)."""
         count = await self._db.fetchval(

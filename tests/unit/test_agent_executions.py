@@ -16,7 +16,6 @@ import pytest
 from agora.core.agent_executions import AgentExecutionManager
 from agora.core.models import AgentExecution, AgentExecutionStatus
 
-
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -271,6 +270,83 @@ class TestDailyCostForAgent:
 
     async def test_empty_is_zero(self, manager):
         assert await manager.daily_cost_for_agent("unknown") == 0.0
+
+
+# ---------------------------------------------------------------------------
+# list_recent (Mission Control, Unit 1)
+# ---------------------------------------------------------------------------
+
+
+class TestListRecent:
+    async def test_empty_table(self, manager):
+        assert await manager.list_recent() == []
+
+    async def test_orders_newest_first(self, manager):
+        """``list_recent`` returns rows DESC by started_at — the freshest
+        wake-up first, the opposite of ``list_active``'s oldest-first."""
+        base = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
+        await manager.record_start(agent_id="a", now=base)
+        await manager.record_start(
+            agent_id="b", now=base + timedelta(minutes=1),
+        )
+        await manager.record_start(
+            agent_id="c", now=base + timedelta(minutes=2),
+        )
+        recent = await manager.list_recent()
+        assert [e.agent_id for e in recent] == ["c", "b", "a"]
+
+    async def test_limit_caps_row_count(self, manager):
+        base = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
+        for i in range(5):
+            await manager.record_start(
+                agent_id=f"a{i}", now=base + timedelta(minutes=i),
+            )
+        recent = await manager.list_recent(limit=2)
+        assert len(recent) == 2
+        # Newest two: a4, a3.
+        assert [e.agent_id for e in recent] == ["a4", "a3"]
+
+    async def test_agent_filter_narrows_to_one_agent(self, manager):
+        base = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
+        await manager.record_start(agent_id="a", now=base)
+        await manager.record_start(
+            agent_id="b", now=base + timedelta(minutes=1),
+        )
+        await manager.record_start(
+            agent_id="a", now=base + timedelta(minutes=2),
+        )
+        recent = await manager.list_recent(agent_id="a")
+        assert len(recent) == 2
+        assert all(e.agent_id == "a" for e in recent)
+        # Still newest-first within the agent.
+        assert recent[0].started_at > recent[1].started_at
+
+    async def test_agent_filter_respects_limit(self, manager):
+        base = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
+        for i in range(4):
+            await manager.record_start(
+                agent_id="a", now=base + timedelta(minutes=i),
+            )
+        recent = await manager.list_recent(agent_id="a", limit=2)
+        assert len(recent) == 2
+
+    async def test_includes_completed_and_active_rows(self, manager):
+        """``list_recent`` is history — it must surface closed rows too,
+        unlike ``list_active`` which only shows in-flight ones."""
+        base = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
+        done = await manager.record_start(agent_id="a", now=base)
+        await manager.record_end(
+            done.execution_id, AgentExecutionStatus.COMPLETED,
+            cost_incurred=0.25,
+        )
+        await manager.record_start(
+            agent_id="b", now=base + timedelta(minutes=1),
+        )
+        recent = await manager.list_recent()
+        by_agent = {e.agent_id: e for e in recent}
+        assert set(by_agent) == {"a", "b"}
+        assert by_agent["a"].status == AgentExecutionStatus.COMPLETED
+        assert by_agent["a"].cost_incurred == pytest.approx(0.25)
 
 
 # ---------------------------------------------------------------------------
