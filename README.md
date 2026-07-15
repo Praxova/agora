@@ -142,11 +142,11 @@ Once the GUI is up with panels registered, hook it into Claude Code:
 claude mcp add --transport http agora-ui http://127.0.0.1:8005/mcp
 ```
 
-Then `ui_list_panels` shows registered panels (v0 ships one:
-`pm_dashboard`), `ui_focus("pm_dashboard")` + `ui_read_panel` returns
-the AccessKit-shaped tree with the reveal action in
-`annotations["actions"]`, and `ui_act reveal {"task_id": "T-42"}`
-selects and focuses that task in the Gantt / Mind Map view.
+Then `ui_list_panels` shows registered panels, `ui_focus(...)` +
+`ui_read_panel` returns the AccessKit-shaped tree with that panel's
+actions in `annotations["actions"]`, and `ui_act` runs one — e.g.
+`ui_act reveal {"task_id": "T-42"}` selects and focuses that task in the
+PM dashboard's Gantt / Mind Map view.
 
 The voice shim can automatically prepend the same context to every
 chat-completions turn — flag-gated, 300 ms total budget, silent-skip if
@@ -154,6 +154,35 @@ the GUI is closed:
 
 ```bash
 export AGORA_SHIM_UI_CONTEXT=1
+```
+
+### Mission Control (daemon ops surface)
+
+Mission Control is the observability + control panel over the
+event-driven daemon stack — the three tables the daemon flags left
+CLI-only: **schedules**, **dispatch rules**, and **agent executions** —
+plus a header strip of live counts (active execs, failures 24h, cost
+today, open escalations, pending triage) and a shadow-corpus card
+tracking Kerux's gate-2 training data. Open it from the toolbar
+(🛰️ Mission). Schedules and rules toggle enabled/active with a
+double-click; executions are read-only. Escalation and triage counts
+jump to the panels that own those workflows rather than duplicating them.
+
+It is also **ContextProvider #2** (`context_id = "mission_control"`), so
+once the agora-ui server is up an agent can read the three tables and
+the corpus numbers over MCP and drive the write path:
+
+```
+ui_read_panel mission_control                      # panes + counts + shadow_corpus
+ui_act mission_control enable_schedule {"schedule": "accept-heartbeat"}
+ui_act mission_control reveal {"kind": "execution", "id": "<id>"}
+```
+
+Schedules resolve the forgiving CLI way — exact name, then unique
+schedule-id prefix. The shadow-corpus path is overridable:
+
+```bash
+export AGORA_KERUX_CORPUS_PATH=/path/to/decision_log.jsonl
 ```
 
 ## Project Structure

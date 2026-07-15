@@ -109,11 +109,12 @@ class _FakeMC:
     context_id = MissionControl.context_id
 
     def __init__(self, *, schedules=None, rules=None, executions=None,
-                 counts=None):
+                 counts=None, shadow_corpus=None):
         self._schedules = schedules or []
         self._rules = rules or []
         self._executions = executions or []
         self._counts = counts or {}
+        self._shadow_corpus = shadow_corpus
 
     context_describe = MissionControl.context_describe
     context_actions = MissionControl.context_actions
@@ -185,6 +186,19 @@ class TestSerialize:
         node = self._full_caches().context_serialize(detail="summary")
         assert node.annotations["schedules_total"] == 2
         assert node.annotations["active_execs"] == 0
+
+    def test_shadow_corpus_annotation_surfaced_when_present(self):
+        mcw = _FakeMC(
+            schedules=[_mk_schedule("a")],
+            counts={"schedules_total": 1},
+            shadow_corpus={"total_gate2": 18, "shadow_rows": 1},
+        )
+        node = mcw.context_serialize(detail="summary")
+        assert node.annotations["shadow_corpus"]["total_gate2"] == 18
+
+    def test_shadow_corpus_annotation_absent_when_none(self):
+        node = self._full_caches().context_serialize(detail="summary")
+        assert "shadow_corpus" not in node.annotations
 
     def test_schedule_rows_shape(self):
         node = self._full_caches().context_serialize(detail="summary")
