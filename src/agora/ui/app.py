@@ -24,6 +24,17 @@ import PySide6.QtAsyncio as QtAsyncio
 # standard remedy. setdefault() means an explicit operator-set value still wins.
 os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
 
+# Force QtWebEngine to software rendering. This box shares its GPU with the
+# local AI stack (Vulkan llama-server, Unmute STT/TTS) which routinely holds
+# most of the VRAM; Chromium's compositor then can't allocate its shared
+# images and fails hard — "Skia OOM / CreateSharedImage: could not create
+# backing / context marked as lost" — after which the GPU context never
+# recovers and the web views (PM Gantt, mind map) render blank with a steady
+# error stream. The views are static diagrams, so software rendering is
+# plenty and removes the VRAM contention entirely. setdefault() lets an
+# operator with headroom re-enable GPU (e.g. QTWEBENGINE_CHROMIUM_FLAGS="").
+os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
+
 import PySide6.QtWebEngineWidgets  # noqa: F401 — import-for-init, must precede QApplication
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
