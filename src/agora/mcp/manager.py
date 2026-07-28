@@ -28,18 +28,28 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import re
 import threading
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Any
 
 from mcp import ClientSession, StdioServerParameters, Tool
+from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
+from mcp.client.streamable_http import streamablehttp_client
 
+from agora.core.mcp_registry import expand_env_vars
 from agora.core.models import MCPServerConfig
 
 logger = logging.getLogger(__name__)
+
+
+class MCPServerUnavailableError(Exception):
+    """A remote (http/sse) MCP server could not be reached at connect
+    time — an EXPECTED, non-fatal condition (e.g. the GUI hosting
+    agora-ui is closed). Logged at WARNING, never blocks the agent's
+    other servers. Distinct from a misconfiguration (bad url / unresolved
+    ${VAR}), which raises loudly as a plain error."""
 
 
 @dataclass
@@ -213,6 +223,16 @@ class MCPManager:
                     len(conn.tools),
                     ", ".join(conn.tool_names),
                 )
+            except MCPServerUnavailableError as exc:
+                # Expected: a remote server that isn't running (e.g. the
+                # GUI hosting agora-ui is closed). WARNING, no traceback,
+                # and — like a failed stdio server — it does not block
+                # the agent's other servers from starting.
+                logger.warning(
+                    "Agent %s: MCP server unavailable — %s",
+                    self.agent_id, exc,
+                )
+                results[server_config.name] = []
             except Exception:
                 logger.exception(
                     "Agent %s: Failed to start MCP server '%s'",
@@ -298,47 +318,119 @@ class MCPManager:
     async def _connect_server(
         self, config: MCPServerConfig
     ) -> MCPConnection:
-        """Spawn an MCP server process and initialize the session."""
-        # Build environment: merge agent-specific env ON TOP of parent env.
-        # This ensures PATH, HOME, etc. are inherited, and agent-specific
-        # vars like OPENAI_API_KEY or SAVE_DIR override as needed.
-        # Also expand ${VAR} references from os.environ.
-        merged_env: dict[str, str] | None = None
-        if config.env:
-            merged_env = dict(os.environ)
-            for key, value in config.env.items():
-                # Expand ${VAR} references from os.environ
-                expanded = re.sub(
-                    r'\$\{(\w+)\}',
-                    lambda m: os.environ.get(m.group(1), m.group(0)),
-                    value,
-                )
-                merged_env[key] = expanded
+        """Connect one MCP server (any transport) and discover its tools.
 
-        params = StdioServerParameters(
-            command=config.command,
-            args=config.args,
-            env=merged_env,
-        )
+        Only the transport-specific stream opening branches on
+        ``config.transport``; everything after — the ClientSession,
+        initialize, list_tools, the MCPConnection — is shared.
 
-        read_stream, write_stream = await self._exit_stack.enter_async_context(
-            stdio_client(params)
-        )
+        For http/sse, a connection failure (server simply not running,
+        e.g. the GUI is closed) is re-raised as :class:`MCPServerUnavailableError`
+        so the caller logs it at WARNING and moves on. A misconfiguration
+        (bad transport, unresolved ``${VAR}`` in the url) raises a plain
+        error and surfaces loudly.
+        """
+        read_stream, write_stream = await self._open_transport(config)
 
-        session = await self._exit_stack.enter_async_context(
-            ClientSession(read_stream, write_stream)
-        )
-
-        await session.initialize()
-
-        tools_result = await session.list_tools()
-        tools = tools_result.tools
+        try:
+            session = await self._exit_stack.enter_async_context(
+                ClientSession(read_stream, write_stream)
+            )
+            await session.initialize()
+            tools = (await session.list_tools()).tools
+        except Exception as exc:
+            # For remote transports the connection is only truly
+            # exercised at initialize() — a down server surfaces here,
+            # not at _open_transport. Treat that as unavailable, not a
+            # crash.
+            if config.transport in ("http", "sse"):
+                raise MCPServerUnavailableError(
+                    f"{config.name!r} ({config.transport}): {exc}"
+                ) from exc
+            raise
 
         return MCPConnection(
             server_name=config.name,
             session=session,
             tools=tools,
         )
+
+    async def _open_transport(self, config: MCPServerConfig):
+        """Open the transport-specific (read_stream, write_stream) pair.
+
+        ``streamablehttp_client`` yields a THREE-tuple
+        ``(read, write, get_session_id)`` — unlike ``stdio_client`` and
+        ``sse_client``, which yield two. Both clients live inside
+        ``self._exit_stack`` exactly as stdio does, so ``stop()`` unwinds
+        them cleanly.
+        """
+        transport = config.transport
+        if transport == "stdio":
+            params = StdioServerParameters(
+                command=config.command,
+                args=config.args,
+                env=self._build_subprocess_env(config),
+            )
+            read, write = await self._exit_stack.enter_async_context(
+                stdio_client(params)
+            )
+            logger.info(
+                "Agent %s: MCP stdio server '%s' (%s)",
+                self.agent_id, config.name, config.command,
+            )
+            return read, write
+
+        if transport == "http":
+            url = expand_env_vars(
+                config.url or "", strict=True,
+                label=f"MCP server {config.name!r} url",
+            )
+            # THREE-tuple, unlike stdio.
+            read, write, _get_session_id = (
+                await self._exit_stack.enter_async_context(
+                    streamablehttp_client(url)
+                )
+            )
+            logger.info(
+                "Agent %s: MCP http server '%s' at %s",
+                self.agent_id, config.name, url,
+            )
+            return read, write
+
+        if transport == "sse":
+            url = expand_env_vars(
+                config.url or "", strict=True,
+                label=f"MCP server {config.name!r} url",
+            )
+            read, write = await self._exit_stack.enter_async_context(
+                sse_client(url)
+            )
+            logger.info(
+                "Agent %s: MCP sse server '%s' at %s",
+                self.agent_id, config.name, url,
+            )
+            return read, write
+
+        raise ValueError(
+            f"MCP server {config.name!r}: unknown transport {transport!r}"
+        )
+
+    def _build_subprocess_env(
+        self, config: MCPServerConfig
+    ) -> dict[str, str] | None:
+        """Build the merged subprocess environment for a stdio server.
+
+        Agent-specific env is layered ON TOP of the parent environment
+        (so PATH, HOME, etc. are inherited) with ``${VAR}`` references
+        expanded from os.environ. Returns None when the config declares
+        no env — this is stdio-only; http/sse never call it.
+        """
+        if not config.env:
+            return None
+        merged = dict(os.environ)
+        for key, value in config.env.items():
+            merged[key] = expand_env_vars(value, strict=False)
+        return merged
 
     # -----------------------------------------------------------------
     # Tool discovery

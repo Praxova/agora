@@ -18,6 +18,41 @@ from agora.core.models import MCPRegistryEntry, MCPServerConfig
 
 logger = logging.getLogger(__name__)
 
+# ${VAR} references in a config value, resolved from os.environ.
+_ENV_VAR_RE = re.compile(r"\$\{(\w+)\}")
+
+
+def expand_env_vars(value: str, *, strict: bool, label: str = "") -> str:
+    """Expand ``${VAR}`` references in ``value`` from ``os.environ``.
+
+    When ``strict`` (used for url resolution), an unresolved ``${VAR}``
+    raises ``ValueError`` naming the offenders — so a misconfigured
+    server fails loudly at connect rather than silently dialing a
+    literal ``${VAR}`` URL. When not strict (subprocess env merge),
+    unresolved references are left as-is, matching the historical
+    behaviour.
+    """
+    import os
+
+    unresolved: list[str] = []
+
+    def _sub(m: re.Match) -> str:
+        name = m.group(1)
+        got = os.environ.get(name)
+        if got is None:
+            unresolved.append(name)
+            return m.group(0)
+        return got
+
+    result = _ENV_VAR_RE.sub(_sub, value)
+    if strict and unresolved:
+        where = f" in {label}" if label else ""
+        raise ValueError(
+            f"Unresolved environment variable(s){where}: "
+            f"{', '.join(unresolved)}"
+        )
+    return result
+
 
 class MCPRegistry:
     """Manage the central MCP server registry.
