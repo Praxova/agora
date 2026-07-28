@@ -136,6 +136,17 @@ SCHEMA_SQL = [
     )
     """,
 
+    # --- MCP HTTP client (url-shaped servers). Idempotent migration for
+    # the long-lived DB; fresh installs get url via a later relaxed
+    # CREATE, but the ADD COLUMN carries existing DBs. http/sse entries
+    # have no command, so the NOT NULL constraint is dropped. ---
+    """
+    ALTER TABLE mcp_registry ADD COLUMN IF NOT EXISTS url TEXT
+    """,
+    """
+    ALTER TABLE mcp_registry ALTER COLUMN command DROP NOT NULL
+    """,
+
     # --- Conversation history per agent ---
     """
     CREATE TABLE IF NOT EXISTS conversations (

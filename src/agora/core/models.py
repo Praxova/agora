@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # ---------------------------------------------------------------------------
 # Enums
@@ -75,13 +75,64 @@ class ProviderConfigModel(BaseModel):
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
+# MCP transport vocabulary: "stdio" (subprocess, the default), "http"
+# (streamable-HTTP, what the GUI-hosted agora-ui server speaks), "sse"
+# (legacy, wired for completeness). Deliberately short tokens — they
+# appear in agent YAML.
+MCP_TRANSPORTS: tuple[str, ...] = ("stdio", "http", "sse")
+
+
+def _validate_mcp_transport(
+    label: str, transport: str, command: str, url: str | None,
+) -> None:
+    """Shared transport/field validation for MCP server configs.
+
+    stdio needs a command and forbids a url; http/sse need a url and
+    forbid a command. Errors name the offending server so a bad YAML is
+    diagnosable without a stack trace.
+    """
+    if transport not in MCP_TRANSPORTS:
+        raise ValueError(
+            f"MCP server {label!r}: transport must be one of "
+            f"{', '.join(MCP_TRANSPORTS)}; got {transport!r}"
+        )
+    if transport == "stdio":
+        if not command:
+            raise ValueError(
+                f"MCP server {label!r}: stdio transport requires a "
+                f"non-empty 'command'"
+            )
+        if url:
+            raise ValueError(
+                f"MCP server {label!r}: stdio transport must not set 'url' "
+                f"(got {url!r})"
+            )
+    else:  # http / sse
+        if not url:
+            raise ValueError(
+                f"MCP server {label!r}: {transport} transport requires a "
+                f"non-empty 'url'"
+            )
+        if command:
+            raise ValueError(
+                f"MCP server {label!r}: {transport} transport must not set "
+                f"'command' (got {command!r})"
+            )
+
+
 class MCPServerConfig(BaseModel):
     """Configuration for a single MCP server attached to an agent."""
     name: str
-    command: str                          # e.g., "npx" or "python"
+    command: str = ""                     # stdio: "npx"/"python"; empty for http/sse
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
-    transport: str = "stdio"              # "stdio" or "sse"
+    transport: str = "stdio"              # "stdio" | "http" | "sse"
+    url: str | None = None                # http/sse endpoint; None for stdio
+
+    @model_validator(mode="after")
+    def _check_transport(self) -> MCPServerConfig:
+        _validate_mcp_transport(self.name, self.transport, self.command, self.url)
+        return self
 
 
 class MCPRegistryEntry(BaseModel):
@@ -94,10 +145,18 @@ class MCPRegistryEntry(BaseModel):
     registry_id: str                      # Unique slug, e.g. "filesystem", "github"
     name: str                             # Display name
     description: str = ""                 # What this server does
-    command: str                          # e.g. "npx", "python", "uvx"
+    command: str = ""                     # stdio command; empty for http/sse
     args: list[str] = Field(default_factory=list)   # Default args
     env: dict[str, str] = Field(default_factory=dict)  # Default env vars
-    transport: str = "stdio"              # "stdio" or "sse"
+    transport: str = "stdio"              # "stdio" | "http" | "sse"
+    url: str | None = None                # http/sse endpoint; None for stdio
+
+    @model_validator(mode="after")
+    def _check_transport(self) -> MCPRegistryEntry:
+        _validate_mcp_transport(
+            self.registry_id, self.transport, self.command, self.url,
+        )
+        return self
 
 
 class ExecutionBudgets(BaseModel):
