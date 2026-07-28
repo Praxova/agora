@@ -1,7 +1,7 @@
 agent_id: tool-proxy
 name: Local Operations Agent
 description: >-
-  Local operations agent. Runs on a local Ollama model (Qwen 2.5 32B) and
+  Local operations agent. Runs on a local 30B-A3B MoE (Qwen3-Coder-30B-A3B) via llama-server and
   wears three hats: (1) tool delegation — executes multi-step MCP tool tasks
   delegated from cloud agents to save cloud tool-use turns; (2) result
   consolidation — summarises tool output before handing it back; (3) event
@@ -24,14 +24,14 @@ can_provide_artifacts:
   - command output
   - triage decisions
 runtime_type: hybrid
-model: qwen2.5:32b
+model: qwen3-coder-30b-a3b
 max_tokens: 8192
 max_tool_rounds: 50
 voice:
   mode: enabled
   default_voice: am_echo
   unmute_voice: unmute-prod-website/default_voice.wav
-  ack_required: true
+  ack_required: false
 # Section 7.7: "strict" | "permissive". Dispatcher triage-timeout fallback
 # reads this field off the tool-proxy's AgentConfig. Flip to "permissive"
 # during a known triage/Ollama outage to forward events directly instead
@@ -120,8 +120,3 @@ mcp_servers:
       - '@modelcontextprotocol/server-filesystem'
       - /home/alton/projects
       - /home/alton/Documents
-  - name: desktop-commander
-    command: npx
-    args:
-      - -y
-      - desktop-commander@latest

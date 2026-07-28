@@ -24,7 +24,7 @@ extra:
 mcp_servers:
   - name: filesystem
     command: npx
-    args: ["-y", "@anthropic-ai/mcp-filesystem@latest", "/home/alton"]
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/home/alton"]
   - name: desktop-commander
     command: npx
-    args: ["-y", "@anthropic-ai/mcp-desktop-commander@latest"]
+    args: ["-y", "@wonderwhy-er/desktop-commander@latest"]
