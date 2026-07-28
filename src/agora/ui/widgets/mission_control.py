@@ -434,10 +434,14 @@ class MissionControl(QWidget):
 
     # ── Data load (pure-ish: managers only, no Qt) ────────────────────
 
-    async def _load_snapshot(self) -> MissionControlSnapshot:
+    async def _load_snapshot(
+        self, *, now: datetime | None = None,
+    ) -> MissionControlSnapshot:
         """Load everything one refresh needs. No Qt access here so the
-        load path is testable with mocked managers."""
-        now = datetime.now(UTC)
+        load path is testable with mocked managers. ``now`` is injectable
+        so time-window counts (failures 24h, cost today) are deterministic
+        in tests; production passes None → current UTC time."""
+        now = now or datetime.now(UTC)
 
         schedules = await self._schedule_manager.list_all()
         rules = await self._dispatch_rule_manager.list_all()

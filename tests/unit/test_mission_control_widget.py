@@ -210,7 +210,10 @@ class TestRuleSource:
 
 class TestLoadSnapshot:
     def test_counts_and_caches_populate(self, qapp):
-        now = datetime.now(UTC)
+        # Fixed midday UTC so the -1h/-2h execs stay within "today" —
+        # otherwise cost_today's UTC-midnight cutoff flakes when the
+        # suite runs within 2h of midnight.
+        now = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
         execs = [
             _mk_exec(status=AgentExecutionStatus.FAILED,
                      started=now - timedelta(hours=1), cost=0.10),
@@ -226,7 +229,7 @@ class TestLoadSnapshot:
             escalations=2,
             triage=4,
         )
-        snap = _run(w._load_snapshot())
+        snap = _run(w._load_snapshot(now=now))
         assert snap.counts["active_execs"] == 3
         assert snap.counts["failures_24h"] == 1
         assert snap.counts["cost_today"] == pytest.approx(0.15)
