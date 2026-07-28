@@ -73,8 +73,9 @@ class MCPRegistry:
         """Add a new MCP server to the registry."""
         await self._db.execute(
             """INSERT INTO mcp_registry
-               (registry_id, name, description, command, args, env, transport)
-               VALUES ($1, $2, $3, $4, $5, $6, $7)""",
+               (registry_id, name, description, command, args, env,
+                transport, url)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)""",
             entry.registry_id,
             entry.name,
             entry.description,
@@ -82,6 +83,7 @@ class MCPRegistry:
             json.dumps(entry.args),
             json.dumps(entry.env),
             entry.transport,
+            entry.url,
         )
         logger.info("Added MCP registry entry: %s", entry.registry_id)
 
@@ -90,14 +92,15 @@ class MCPRegistry:
         await self._db.execute(
             """UPDATE mcp_registry
                SET name = $1, description = $2, command = $3, args = $4,
-                   env = $5, transport = $6, updated_at = NOW()
-               WHERE registry_id = $7""",
+                   env = $5, transport = $6, url = $7, updated_at = NOW()
+               WHERE registry_id = $8""",
             entry.name,
             entry.description,
             entry.command,
             json.dumps(entry.args),
             json.dumps(entry.env),
             entry.transport,
+            entry.url,
             entry.registry_id,
         )
         logger.info("Updated MCP registry entry: %s", entry.registry_id)
@@ -132,10 +135,14 @@ class MCPRegistry:
         entry: MCPRegistryEntry,
         arg_overrides: list[str] | None = None,
         env_overrides: dict[str, str] | None = None,
+        url_override: str | None = None,
     ) -> MCPServerConfig:
         """Convert a registry entry to an MCPServerConfig.
 
         If overrides are provided, they replace the defaults entirely.
+        ``url_override`` lets a per-agent assignment point an http/sse
+        server at a different endpoint than the registry default (e.g. a
+        non-default port).
         """
         return MCPServerConfig(
             name=entry.registry_id,
@@ -143,6 +150,7 @@ class MCPRegistry:
             args=arg_overrides if arg_overrides is not None else list(entry.args),
             env=env_overrides if env_overrides is not None else dict(entry.env),
             transport=entry.transport,
+            url=url_override if url_override is not None else entry.url,
         )
 
     @staticmethod
@@ -159,11 +167,14 @@ class MCPRegistry:
         entry: MCPRegistryEntry,
         arg_overrides: list[str] | None = None,
         timeout: float = 30.0,
+        url_override: str | None = None,
     ) -> dict:
-        """Test an MCP server by spawning it and checking initialization.
+        """Test an MCP server by connecting and listing its tools.
 
-        Dispatches to a background thread with SelectorEventLoop when
-        running under QtAsyncio (which doesn't support subprocess_exec).
+        stdio servers are spawned as a subprocess; http/sse servers are
+        dialed with the SDK client. Under QtAsyncio (no subprocess_exec,
+        and httpx-under-Qt is a landmine) the whole test runs on a
+        temporary background SelectorEventLoop thread.
 
         Returns a dict with:
             success: bool
@@ -171,9 +182,16 @@ class MCPRegistry:
             message: str      (human-readable result)
             elapsed: float    (seconds)
         """
+        if entry.transport in ("http", "sse"):
+            def _factory():
+                return self._test_url_impl(entry, url_override, timeout)
+        else:
+            def _factory():
+                return self._test_server_impl(entry, arg_overrides, timeout)
+
         if self._needs_background_loop():
-            return await self._dispatch_test(entry, arg_overrides, timeout)
-        return await self._test_server_impl(entry, arg_overrides, timeout)
+            return await self._dispatch_on_bg(_factory)
+        return await _factory()
 
     @staticmethod
     def _needs_background_loop() -> bool:
@@ -184,13 +202,10 @@ class MCPRegistry:
         except RuntimeError:
             return False
 
-    async def _dispatch_test(
-        self,
-        entry: MCPRegistryEntry,
-        arg_overrides: list[str] | None,
-        timeout: float,
-    ) -> dict:
-        """Run the test on a temporary background thread with SelectorEventLoop."""
+    async def _dispatch_on_bg(self, coro_factory) -> dict:
+        """Run a test coroutine on a temporary background thread with a
+        SelectorEventLoop — needed under QtAsyncio for both subprocess
+        spawning (stdio) and httpx (http/sse)."""
         bg_loop = asyncio.SelectorEventLoop()
 
         def _run():
@@ -202,10 +217,7 @@ class MCPRegistry:
         thread.start()
 
         try:
-            future = asyncio.run_coroutine_threadsafe(
-                self._test_server_impl(entry, arg_overrides, timeout),
-                bg_loop,
-            )
+            future = asyncio.run_coroutine_threadsafe(coro_factory(), bg_loop)
             return await asyncio.wrap_future(future)
         finally:
             # Give the loop a moment to process pending transport cleanup
@@ -394,6 +406,69 @@ class MCPRegistry:
                 "elapsed": round(elapsed, 2),
             }
 
+    async def _test_url_impl(
+        self,
+        entry: MCPRegistryEntry,
+        url_override: str | None,
+        timeout: float,
+    ) -> dict:
+        """Connect to an http/sse MCP server via the SDK client and list
+        its tools. A server that is simply down (e.g. GUI closed) yields
+        a truthful ``success=False`` with a helpful message — not a false
+        FAIL from spawning an empty command."""
+        import time
+        from contextlib import AsyncExitStack
+
+        from mcp import ClientSession
+        from mcp.client.sse import sse_client
+        from mcp.client.streamable_http import streamablehttp_client
+
+        raw_url = url_override if url_override is not None else (entry.url or "")
+        try:
+            url = expand_env_vars(
+                raw_url, strict=True, label=f"{entry.registry_id!r} url",
+            )
+        except ValueError as exc:
+            return {
+                "success": False, "tools": [],
+                "message": str(exc), "elapsed": 0.0,
+            }
+
+        start = time.monotonic()
+        try:
+            async with AsyncExitStack() as stack:
+                if entry.transport == "http":
+                    read, write, _ = await stack.enter_async_context(
+                        streamablehttp_client(url)
+                    )
+                else:  # sse
+                    read, write = await stack.enter_async_context(
+                        sse_client(url)
+                    )
+                session = await stack.enter_async_context(
+                    ClientSession(read, write)
+                )
+                await asyncio.wait_for(session.initialize(), timeout=timeout)
+                result = await asyncio.wait_for(
+                    session.list_tools(), timeout=timeout
+                )
+                tools = [t.name for t in result.tools]
+            return {
+                "success": True,
+                "tools": tools,
+                "message": f"OK — {len(tools)} tool(s) at {url}",
+                "elapsed": round(time.monotonic() - start, 2),
+            }
+        except Exception as exc:
+            return {
+                "success": False,
+                "tools": [],
+                "message": (
+                    f"Could not reach {url} (is the GUI running?): {exc}"
+                ),
+                "elapsed": round(time.monotonic() - start, 2),
+            }
+
     # ── Internal ────────────────────────────────────────────────────
 
     @staticmethod
@@ -402,8 +477,12 @@ class MCPRegistry:
             registry_id=row["registry_id"],
             name=row["name"],
             description=row["description"],
-            command=row["command"],
+            # Old rows predate the url column being nullable; a NULL
+            # command becomes "" so the model validator (stdio needs a
+            # command) still holds for legacy stdio rows.
+            command=row["command"] or "",
             args=json.loads(row["args"]),
             env=json.loads(row["env"]),
             transport=row["transport"],
+            url=row["url"],
         )

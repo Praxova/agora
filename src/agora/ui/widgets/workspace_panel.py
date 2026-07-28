@@ -577,7 +577,9 @@ class SettingsTab(QWidget):
         layout.addLayout(mcp_header)
 
         self._mcp_tree = QTreeWidget()
-        self._mcp_tree.setHeaderLabels(["Name", "Command", "Args"])
+        # Column 1 is the transport target: a command for stdio, a URL
+        # for http/sse (the transport is stored in hidden data).
+        self._mcp_tree.setHeaderLabels(["Name", "Command / URL", "Args"])
         self._mcp_tree.setRootIsDecorated(False)
         self._mcp_tree.setMaximumHeight(100)
         self._mcp_tree.setFont(QFont("Sans", 10))
@@ -673,7 +675,8 @@ class SettingsTab(QWidget):
         for s in self._config.mcp_servers:
             item = QTreeWidgetItem()
             item.setText(0, s.name)
-            item.setText(1, s.command)
+            # Column 1 shows the command (stdio) or the url (http/sse).
+            item.setText(1, s.url if (s.transport in ("http", "sse")) else s.command)
             item.setText(2, " ".join(s.args))
             # Store env + transport as hidden data
             item.setData(0, Qt.ItemDataRole.UserRole, dict(s.env))
@@ -821,7 +824,10 @@ class SettingsTab(QWidget):
             if entry:
                 item = QTreeWidgetItem()
                 item.setText(0, entry.registry_id)
-                item.setText(1, entry.command)
+                # Show url for http/sse entries, command for stdio.
+                item.setText(1, entry.url if (
+                    entry.transport in ("http", "sse")
+                ) else entry.command)
                 item.setText(2, " ".join(args))
                 # Store env + transport as hidden data
                 item.setData(0, Qt.ItemDataRole.UserRole,
@@ -858,14 +864,21 @@ class SettingsTab(QWidget):
         for i in range(self._mcp_tree.topLevelItemCount()):
             item = self._mcp_tree.topLevelItem(i)
             name = item.text(0).strip()
-            command = item.text(1).strip()
+            # Column 1 is the command for stdio and the url for http/sse.
+            col1 = item.text(1).strip()
             args_str = item.text(2).strip()
             args = args_str.split() if args_str else []
             env = item.data(0, Qt.ItemDataRole.UserRole) or {}
             transport = item.data(1, Qt.ItemDataRole.UserRole) or "stdio"
-            if name and command:
+            if not name or not col1:
+                continue
+            if transport in ("http", "sse"):
                 mcp_servers.append(MCPServerConfig(
-                    name=name, command=command, args=args,
+                    name=name, transport=transport, url=col1,
+                ))
+            else:
+                mcp_servers.append(MCPServerConfig(
+                    name=name, command=col1, args=args,
                     env=env, transport=transport,
                 ))
 

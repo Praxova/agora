@@ -1252,6 +1252,7 @@ class MainWindow(QMainWindow):
                 args=args if args else list(entry.args),
                 env=dict(entry.env),
                 transport=entry.transport,
+                url=entry.url,
             )
             updated_servers = list(config.mcp_servers) + [new_server]
 
