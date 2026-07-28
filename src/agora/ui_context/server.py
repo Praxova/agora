@@ -39,6 +39,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 import threading
 from typing import Any
 
@@ -523,3 +524,109 @@ def is_running() -> bool:
     """True iff the server thread is currently alive."""
     with _lifecycle_lock:
         return _thread is not None and _thread.is_alive()
+
+
+# ---------------------------------------------------------------------------
+# Central registry seeding (mcp-http Unit 4)
+#
+# Unlike the stdio servers, agora-ui is GUI-hosted and has no main() of
+# its own — so the ensure_registered + --register helper lives here and
+# is invoked via `python -m agora.ui_context.server --register`. Mirrors
+# mindmap/mcp_server.py's pattern, but the entry is url-shaped (http).
+# ---------------------------------------------------------------------------
+
+REGISTRY_ID = "agora-ui"
+REGISTRY_NAME = "Agora UI Context"
+REGISTRY_DESCRIPTION = (
+    "Read + steer the running Agora GUI: ui_list_panels, ui_read_panel, "
+    "ui_act, ui_focus. Streamable-HTTP, loopback-only. The GUI must be "
+    "running with AGORA_ENABLE_UI_MCP=1 for this server to answer — an "
+    "agent assigned this server simply starts without the ui_* tools "
+    "when the GUI is closed."
+)
+# ${VAR} is deliberate — Unit 2's connect-time expansion resolves it, so
+# a non-default AGORA_UI_MCP_PORT needs no re-registration.
+REGISTRY_URL = "http://127.0.0.1:${AGORA_UI_MCP_PORT}/mcp"
+
+
+def build_registry_entry() -> Any:
+    """The url-shaped ``agora-ui`` registry entry (transport=http)."""
+    from agora.core.models import MCPRegistryEntry
+    return MCPRegistryEntry(
+        registry_id=REGISTRY_ID,
+        name=REGISTRY_NAME,
+        description=REGISTRY_DESCRIPTION,
+        command="",
+        args=[],
+        env={},
+        transport="http",
+        url=REGISTRY_URL,
+    )
+
+
+async def ensure_registered(registry: Any) -> Any:
+    """Idempotently add-or-update the ``agora-ui`` registry entry
+    (keyed on registry_id). Returns the entry."""
+    entry = build_registry_entry()
+    existing = await registry.get(entry.registry_id)
+    if existing is None:
+        await registry.add(entry)
+        logger.info("Registered %s in the MCP registry.", entry.registry_id)
+    else:
+        await registry.update(entry)
+        logger.info("Updated %s in the MCP registry.", entry.registry_id)
+    return entry
+
+
+async def _register_cli() -> int:
+    """``--register`` flow: seed agora-ui, then smoke it via
+    registry.test_server() (which will report the GUI being down as a
+    truthful failure — registration itself still succeeds). Returns a
+    process exit code (0 = registered; the smoke result never fails the
+    exit, since --register is typically run without the GUI up)."""
+    from agora.core.database import Database
+    from agora.core.mcp_registry import MCPRegistry
+
+    dsn = os.environ.get(
+        "AGORA_DATABASE_URL",
+        "postgresql://agora:agora_dev@localhost:5433/agora",
+    )
+    db = Database(dsn)
+    await db.connect()
+    try:
+        registry = MCPRegistry(db)
+        entry = await ensure_registered(registry)
+        print(f"Registered {entry.registry_id} in the MCP registry.")
+        print(
+            "Assign it to an agent from the 🗄️ MCP Registry panel, then "
+            "restart the agent. The GUI must be running with "
+            "AGORA_ENABLE_UI_MCP=1 for the ui_* tools to appear."
+        )
+        result = await registry.test_server(entry)
+        status = "reachable" if result.get("success") else "not reachable"
+        print(f"Smoke: {status} — {result.get('message', '')}")
+        return 0
+    finally:
+        await db.close()
+
+
+def main() -> None:
+    """Entry point for ``python -m agora.ui_context.server``.
+
+    Only ``--register`` is supported (the server itself is GUI-hosted and
+    started from ``agora.ui.app``, not standalone)."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+    )
+    if "--register" in sys.argv[1:]:
+        raise SystemExit(asyncio.run(_register_cli()))
+    print(
+        "agora-ui context server is GUI-hosted; it starts with the GUI "
+        "when AGORA_ENABLE_UI_MCP=1.\n"
+        "Use --register to add it to the central MCP registry."
+    )
+
+
+if __name__ == "__main__":
+    main()

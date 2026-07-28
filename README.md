@@ -156,6 +156,43 @@ the GUI is closed:
 export AGORA_SHIM_UI_CONTEXT=1
 ```
 
+#### Attaching the UI context server to an agent
+
+Agora's own agents can call the four `ui_*` verbs too — the MCP client
+now speaks streamable-HTTP, not just stdio. Seed the server into the
+central registry, then assign it like any other:
+
+```bash
+# 1. Register the url-shaped agora-ui entry (idempotent).
+python -m agora.ui_context.server --register
+```
+
+Then open the 🗄️ **MCP Registry** panel, assign **Agora UI Context** to
+the agent (e.g. the Engineering Manager), and **restart the agent** — MCP
+servers are attached at agent start. Its startup log will list the
+`ui_*` tools, and it can answer "what's on the Mission Control screen?"
+from `ui_read_panel`, or steer the operator's screen with
+`ui_act … reveal`.
+
+The registry url is `http://127.0.0.1:${AGORA_UI_MCP_PORT}/mcp` — the
+`${AGORA_UI_MCP_PORT}` is resolved from the environment at connect time,
+so **export `AGORA_UI_MCP_PORT`** (matching what the GUI binds to;
+default `8005`) in the shell that launches the agent:
+
+```bash
+export AGORA_UI_MCP_PORT=8005
+```
+
+Caveats (by design — no reconnect/retry in v0):
+
+- The **GUI must be running** with `AGORA_ENABLE_UI_MCP=1`. If it's
+  closed when the agent starts, the agent simply comes up **without** the
+  `ui_*` tools (a WARNING in its log) — it does not crash, and its other
+  servers are unaffected. Restart the agent once the GUI is up to pick
+  the tools back up.
+- An unset `AGORA_UI_MCP_PORT` fails loudly at connect (the agent logs
+  an unresolved-variable error) rather than dialing a broken URL.
+
 ### Mission Control (daemon ops surface)
 
 Mission Control is the observability + control panel over the
