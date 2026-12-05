@@ -1,3 +1,17 @@
+# Copyright 2026 Praxova
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Unit tests for the Agora PM manager.
 
 Uses the shared test PostgreSQL database via the conftest `db` fixture.
@@ -37,14 +51,14 @@ class TestTaskIDGeneration:
     async def test_multiple_projects(self, manager):
         """Different projects should have independent ID sequences."""
         agora1 = await manager.create_task("agora-dev", "Agora task 1")
-        ita1 = await manager.create_task("it-agent", "ITA task 1")
+        ita1 = await manager.create_task("demo-app", "Demo task 1")
         agora2 = await manager.create_task("agora-dev", "Agora task 2")
-        ita2 = await manager.create_task("it-agent", "ITA task 2")
+        ita2 = await manager.create_task("demo-app", "Demo task 2")
 
         assert agora1["id"] == "AGORA-001"
-        assert ita1["id"] == "ITA-001"
+        assert ita1["id"] == "DEM-001"
         assert agora2["id"] == "AGORA-002"
-        assert ita2["id"] == "ITA-002"
+        assert ita2["id"] == "DEM-002"
 
     async def test_unknown_project_prefix(self, manager):
         """Unknown projects should get a prefix from first 3 chars."""
@@ -70,7 +84,7 @@ class TestTaskCRUD:
     async def test_create_task_full(self, manager):
         """Create a task with all fields."""
         task = await manager.create_task(
-            project_id="it-agent",
+            project_id="demo-app",
             title="Build feature",
             description="Detailed description here",
             priority="high",
@@ -78,7 +92,7 @@ class TestTaskCRUD:
             assigned_to="programmer",
             tags=["backend", "urgent"],
         )
-        assert task["id"] == "ITA-001"
+        assert task["id"] == "DEM-001"
         assert task["title"] == "Build feature"
         assert task["description"] == "Detailed description here"
         assert task["priority"] == "high"
@@ -150,7 +164,7 @@ class TestTaskCRUD:
         """List tasks with filtering."""
         await manager.create_task("agora-dev", "Task 1", priority="high")
         await manager.create_task("agora-dev", "Task 2", priority="low")
-        await manager.create_task("it-agent", "Task 3", priority="high")
+        await manager.create_task("demo-app", "Task 3", priority="high")
 
         # All tasks
         all_tasks = await manager.list_tasks()
@@ -214,7 +228,7 @@ class TestMilestoneCRUD:
         """List milestones with filtering."""
         await manager.create_milestone("agora-dev", "M1", status="active")
         await manager.create_milestone("agora-dev", "M2", status="completed")
-        await manager.create_milestone("it-agent", "M1", status="active")
+        await manager.create_milestone("demo-app", "M1", status="active")
 
         all_ms = await manager.list_milestones()
         assert len(all_ms) == 3
@@ -280,7 +294,7 @@ class TestNotes:
         """List all notes for a project."""
         await manager.add_note("agora-dev", "Note 1", "human")
         await manager.add_note("agora-dev", "Note 2", "human")
-        await manager.add_note("it-agent", "Note 3", "human")
+        await manager.add_note("demo-app", "Note 3", "human")
 
         agora_notes = await manager.list_notes(project_id="agora-dev")
         assert len(agora_notes) == 2
@@ -295,7 +309,7 @@ class TestReporting:
         await manager.create_task("agora-dev", "T1")
         t2 = await manager.create_task("agora-dev", "T2")
         await manager.move_task(t2["id"], "done")
-        t3 = await manager.create_task("it-agent", "T3")
+        t3 = await manager.create_task("demo-app", "T3")
         await manager.block_task(t3["id"], reason="Blocked")
 
         # Create milestone
@@ -321,7 +335,7 @@ class TestReporting:
     async def test_blocked_tasks(self, manager):
         """Get all blocked tasks."""
         t1 = await manager.create_task("agora-dev", "T1")
-        t2 = await manager.create_task("it-agent", "T2")
+        t2 = await manager.create_task("demo-app", "T2")
         await manager.block_task(t1["id"], reason="Blocked 1")
         await manager.block_task(t2["id"], reason="Blocked 2")
 

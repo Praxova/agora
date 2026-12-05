@@ -22,7 +22,7 @@ This session integrates the hybrid module into Agora's core so that:
 4. A `tool-proxy` agent YAML exists for immediate use
 
 **Design doc:** `docs/HYBRID_ARCHITECTURE.md`  
-**Project root:** `/home/alton/projects/agora`  
+**Project root:** `/path/to/agora`  
 
 ---
 
@@ -199,7 +199,7 @@ provider:
 mcp_servers:
   - name: filesystem
     command: npx
-    args: ["-y", "@anthropic-ai/mcp-filesystem@latest", "/home/alton"]
+    args: ["-y", "@anthropic-ai/mcp-filesystem@latest", "~"]
   - name: desktop-commander
     command: npx
     args: ["-y", "@anthropic-ai/mcp-desktop-commander@latest"]

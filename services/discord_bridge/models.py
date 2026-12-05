@@ -1,3 +1,17 @@
+# Copyright 2026 Praxova
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """
 Shared Pydantic models for the Agora Discord Bridge.
 Used across bridge_service, bridge_api, and mcp_server.
@@ -14,7 +28,7 @@ class RoutingEntry(BaseModel):
 
     thread_id: int = Field(..., description="Discord thread ID")
     agent_id: str = Field(..., description="Agora agent ID that owns this thread")
-    product: str = Field(..., description="Product name (e.g. 'bluewriter')")
+    product: str = Field(..., description="Product name (e.g. 'my-product')")
     version: str = Field(..., description="Version being tested (e.g. 'v1.1-beta')")
     channel_id: int = Field(..., description="Parent Discord channel ID")
     is_bug_channel: bool = Field(default=False)

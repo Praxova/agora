@@ -1,7 +1,7 @@
 # Phase 7.7b — Per-Agent Voice YAML Hygiene Pass
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Sub-phase:** 7.7b of the Phase 7 voice redesign (second of three sessions for 7.7)
 **Estimated effort:** ½ session
 **Predecessor:** 7.7a — Shim↔Unmute auth gap closure (must be merged first)

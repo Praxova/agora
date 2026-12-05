@@ -1,3 +1,17 @@
+# Copyright 2026 Praxova
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """MCP Manager — per-agent MCP server lifecycle and tool routing.
 
 Manages the lifecycle of MCP server processes for a single agent.
@@ -38,7 +52,7 @@ from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client
 
-from agora.core.mcp_registry import expand_env_vars
+from agora.core.mcp_registry import expand_env_vars, launch_defaults
 from agora.core.models import MCPServerConfig
 
 logger = logging.getLogger(__name__)
@@ -366,9 +380,15 @@ class MCPManager:
         """
         transport = config.transport
         if transport == "stdio":
+            _defaults = launch_defaults()
             params = StdioServerParameters(
-                command=config.command,
-                args=config.args,
+                command=expand_env_vars(
+                    config.command, strict=False, defaults=_defaults
+                ),
+                args=[
+                    expand_env_vars(a, strict=False, defaults=_defaults)
+                    for a in (config.args or [])
+                ],
                 env=self._build_subprocess_env(config),
             )
             read, write = await self._exit_stack.enter_async_context(

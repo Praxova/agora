@@ -1,7 +1,7 @@
 # Phase 7.2 — Voice Mode System Prompt Update
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Sub-phase:** 7.2 of the Phase 7 voice redesign
 **Estimated effort:** ~0.5 session (pure prompt engineering plus light validation)
 

@@ -62,7 +62,7 @@ Before writing any code, read these files to understand the existing backend and
 - **The runtime's streaming API** handles tool_use internally. It yields text tokens, pauses during tool execution, yields `"\n"` after tool rounds, then continues streaming the final response. The chat widget needs to detect tool rounds somehow — look at `_extract_tool_calls()` and the logging in runtime.py for how tool calls are surfaced.
 - **Tool-use visibility:** The runtime logs tool calls (`logger.info("Agent %s calling tool: %s")`). For the GUI, we may want to add a callback mechanism to the runtime so the chat widget can show tool activity inline. A simple approach: add an optional `on_tool_call: Callable` to the runtime that the widget provides.
 - **History format:** `load_history()` returns `[{"role": "user"|"assistant", "content": "..."}]`
-- **All file I/O goes through Desktop Commander or Filesystem MCP** — you're in a container, write files to my workstation at `/home/alton/projects/agora/`.
+- **All file I/O goes through Desktop Commander or Filesystem MCP** — you're in a container, write files to my workstation at `~/projects/agora/`.
 - **Lint/test after changes:** `ruff check src/ tests/` and `pytest tests/ -q` — currently 114 tests, all passing, zero lint errors.
 
 ## Project Structure

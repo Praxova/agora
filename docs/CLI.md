@@ -391,7 +391,7 @@ agora status
 ┏━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃ Component      ┃ Status                                 ┃
 ┡━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
-│ Database       │ Connected (/home/alton/.agora/agora.db)│
+│ Database       │ Connected (~/.agora/agora.db)│
 │ Agent Registry │ 5 agent(s) loaded                      │
 │ Message Bus    │ 42 message(s) (3 queued)               │
 │ MCP Servers    │ 3 agent(s) configured                  │

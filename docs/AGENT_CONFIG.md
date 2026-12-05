@@ -88,7 +88,7 @@ mcp_servers:
     args:                              # Command-line arguments
       - -y
       - '@modelcontextprotocol/server-filesystem'
-      - /home/alton/projects/agora
+      - ${AGORA_HOME}
     env:                               # Environment variables (optional)
       NODE_PATH: /usr/lib/node_modules
     transport: stdio                   # "stdio" (default) or "sse"
@@ -103,13 +103,13 @@ Multiple MCP servers per agent are supported and common. For example, an enginee
 ```yaml
 mcp_servers:
   - name: agora-admin
-    command: /home/alton/projects/agora/.venv/bin/python
+    command: ${AGORA_HOME}/.venv/bin/python
     args: [-m, agora.mcp.admin_server]
   - name: filesystem
     command: npx
-    args: [-y, '@modelcontextprotocol/server-filesystem', /home/alton/projects/agora]
+    args: [-y, '@modelcontextprotocol/server-filesystem', ${AGORA_HOME}]
   - name: agora-pm
-    command: /home/alton/projects/agora/.venv/bin/python
+    command: ${AGORA_HOME}/.venv/bin/python
     args: [-m, agora.pm.mcp_server]
 ```
 
@@ -168,14 +168,14 @@ system_prompt: |
   (full system prompt content here)
 mcp_servers:
   - name: agora-admin
-    command: /home/alton/projects/agora/.venv/bin/python
+    command: ${AGORA_HOME}/.venv/bin/python
     args: [-m, agora.mcp.admin_server]
   - name: filesystem
     command: npx
     args:
       - -y
       - '@modelcontextprotocol/server-filesystem'
-      - /home/alton/projects/agora
+      - ${AGORA_HOME}
 ```
 
 ---
@@ -200,8 +200,8 @@ model: claude-sonnet-4-6
 max_tokens: 16384
 voice: am_michael
 runtime_type: code
-working_directory: /home/alton/Documents/lucid-it-agent
-venv_path: /home/alton/Documents/lucid-it-agent/.venv
+working_directory: /path/to/my-project
+venv_path: /path/to/my-project/.venv
 system_prompt: |
   You are the Programmer for the IT Agent project...
 mcp_servers: []

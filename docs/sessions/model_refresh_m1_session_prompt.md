@@ -1,7 +1,7 @@
 # Model Refresh M1 — Usage Pricing Integrity
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Series:** M1 of the model-refresh trio (M1 pricing integrity → M2 code defaults → M3 agent YAML bumps; M3 is applied directly by the Engineering Manager session via Desktop Commander, not by Code)
 **Estimated effort:** 1 short session, single commit
 **Predecessor:** Phase 7 voice merge (`b8e1e17`)

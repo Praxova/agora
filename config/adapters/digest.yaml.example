@@ -41,7 +41,7 @@ settings:
     command: uv
     args:
       - --directory
-      - /home/alton/projects/microsoft-mcp
+      - ~/projects/microsoft-mcp
       - run
       - microsoft-mcp
     env:

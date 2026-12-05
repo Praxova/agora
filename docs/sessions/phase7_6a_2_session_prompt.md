@@ -1,7 +1,7 @@
 # Phase 7.6a-2 — Audio I/O Service Hardening
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Sub-phase:** 7.6a-2 of the Phase 7 voice redesign (second of a 2-session split for 7.6a)
 **Estimated effort:** 1 session
 **Predecessor:** 7.6a-1 (audio I/O service scaffolding) — must be merged first

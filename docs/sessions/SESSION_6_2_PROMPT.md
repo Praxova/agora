@@ -18,7 +18,7 @@ Agora is adding hybrid cloud/local tool execution (Phase 6). Session 6.1 created
 This session creates the **bridge** — a FastMCP server that Claude Desktop (or any MCP client) connects to. When the cloud LLM calls `delegate_tools`, the bridge dispatches the task to the `LocalToolAgent`, compresses the result, and returns it.
 
 **Design doc:** `docs/HYBRID_ARCHITECTURE.md`  
-**Project root:** `/home/alton/projects/agora`  
+**Project root:** `/path/to/agora`  
 **Test command:** `python -m pytest tests/unit/test_hybrid_bridge.py -v`  
 
 ---
@@ -95,7 +95,7 @@ Usage:
             "agora-hybrid": {
                 "command": "python",
                 "args": ["-m", "agora.hybrid.bridge"],
-                "env": {"AGORA_PROJECT_ROOT": "/home/alton/projects/agora"}
+                "env": {"AGORA_PROJECT_ROOT": "/path/to/agora"}
             }
         }
     }
@@ -242,7 +242,7 @@ task_timeout: 300  # seconds
 mcp_servers:
   - name: filesystem
     command: npx
-    args: ["-y", "@anthropic-ai/mcp-filesystem@latest", "/home/alton"]
+    args: ["-y", "@anthropic-ai/mcp-filesystem@latest", "~"]
   - name: desktop-commander
     command: npx
     args: ["-y", "@anthropic-ai/mcp-desktop-commander@latest"]

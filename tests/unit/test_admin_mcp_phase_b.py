@@ -1,3 +1,17 @@
+# Copyright 2026 Praxova
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Tests for the Agora Admin MCP Server — Phase B (CRUD operations).
 
 Tests agent, project, and MCP registry create/update/delete operations.
@@ -709,8 +723,8 @@ class TestDevOpsWorkflow:
 
         # 3. Create the project
         r5 = json.loads(await agora_create_project(
-            project_id="quantumbi",
-            name="QuantumBI Development",
+            project_id="demo-project",
+            name="Demo Project Development",
             description="Business intelligence platform",
             agent_ids=["data-analyst", "viz-designer"],
         ))

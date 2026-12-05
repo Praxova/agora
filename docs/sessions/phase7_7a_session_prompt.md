@@ -1,7 +1,7 @@
 # Phase 7.7a — Shim↔Unmute Auth Gap Closure
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Sub-phase:** 7.7a of the Phase 7 voice redesign (first of three sessions for 7.7)
 **Estimated effort:** 1 session
 **Predecessor:** 7.6b-2 — GUI ↔ audio service integration (merged at `c206cde` + fixes `7808b30`, `8cb6451`)

@@ -1,3 +1,17 @@
+# Copyright 2026 Praxova
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Tests for agent_wizard — AddAgentWizard and DeleteAgentDialog.
 
 Tests the data collection, validation, and config building logic
@@ -46,12 +60,12 @@ class TestAgentConfigBuilding:
             capabilities=["Python development"],
             system_prompt="You write code.",
             runtime_type="code",
-            working_directory="/home/alton/projects/test",
-            venv_path="/home/alton/projects/test/.venv",
+            working_directory="/home/user/projects/test",
+            venv_path="/home/user/projects/test/.venv",
             max_tokens=8192,
         )
         assert config.runtime_type == "code"
-        assert config.working_directory == "/home/alton/projects/test"
+        assert config.working_directory == "/home/user/projects/test"
         assert config.max_tokens == 8192
 
     def test_full_config(self):
@@ -238,8 +252,8 @@ class TestWizardDataCollection:
             "model": "claude-sonnet-4-5-20250929",
             "max_tokens": 8192,
             "runtime_type": "code",
-            "working_directory": "/home/alton/projects/myproject",
-            "venv_path": "/home/alton/projects/myproject/.venv",
+            "working_directory": "/home/user/projects/myproject",
+            "venv_path": "/home/user/projects/myproject/.venv",
             "voice": "am_adam",
             "system_prompt": "You write code.",
         }
@@ -252,5 +266,5 @@ class TestWizardDataCollection:
             mcp_servers=[],
         )
         assert config.runtime_type == "code"
-        assert config.working_directory == "/home/alton/projects/myproject"
+        assert config.working_directory == "/home/user/projects/myproject"
         assert config.max_tokens == 8192

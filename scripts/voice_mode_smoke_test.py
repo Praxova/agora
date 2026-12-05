@@ -1,3 +1,17 @@
+# Copyright 2026 Praxova
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Phase 7.2 voice-mode prompt compliance smoke test.
 
 Manually invokes three representative cloud agents with voice mode
@@ -22,8 +36,8 @@ What the script does
 
 For each of:
   - agora-engineering-manager
-  - programmer
-  - marketing-manager
+  - agora-programmer
+  - tool-proxy
 
 it loads the agent's YAML config, builds the system prompt as
 ``config.system_prompt + "\\n\\n---\\n\\n" + VOICE_MODE_INSTRUCTIONS``,
@@ -79,8 +93,8 @@ SUMMARY_LIMIT = 50
 # Default agent ids to probe (operator-curated representative sample).
 DEFAULT_AGENTS = (
     "agora-engineering-manager",
-    "programmer",
-    "marketing-manager",
+    "agora-programmer",
+    "tool-proxy",
 )
 
 DEFAULT_PROMPT = (

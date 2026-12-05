@@ -1,7 +1,7 @@
 # Phase 7.1 — Voice Tag Parser Refactor
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Sub-phase:** 7.1 of the Phase 7 voice redesign
 **Estimated effort:** 1 session
 

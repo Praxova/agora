@@ -390,8 +390,8 @@ A `.desktop` file is included at the project root for GNOME/XDG desktop integrat
 Type=Application
 Name=Agora
 Comment=Linux-native multi-agent orchestration platform for Claude
-Exec=/home/alton/projects/agora/.venv/bin/agora-gui
-Icon=/home/alton/projects/agora/src/agora/ui/assets/agora-icon.png
+Exec=/path/to/agora/.venv/bin/agora-gui
+Icon=/path/to/agora/src/agora/ui/assets/agora-icon.png
 Terminal=false
 Categories=Development;Utility;
 Keywords=AI;Claude;Agent;Chat;
@@ -407,7 +407,7 @@ update-desktop-database ~/.local/share/applications/
 
 After this, Agora appears in the GNOME application launcher.
 
-> **Note:** The `Exec` and `Icon` paths in `agora.desktop` are hardcoded to `/home/alton/projects/agora/`. If the project is installed elsewhere, edit the file before copying.
+> **Note:** `agora.desktop` is a template: its `Exec` and `Icon` paths use an `@AGORA_DIR@` placeholder. Run `make install-desktop` to substitute your checkout path and install it into `~/.local/share/applications/` (instead of copying the file by hand).
 
 ---
 
@@ -509,7 +509,7 @@ Requires=docker.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-WorkingDirectory=/home/alton/projects/agora
+WorkingDirectory=/path/to/agora
 ExecStart=/usr/bin/docker compose up -d postgres
 ExecStop=/usr/bin/docker compose stop postgres
 
@@ -535,8 +535,8 @@ Requires=agora-postgres.service
 [Service]
 Type=simple
 Environment=DISPLAY=:0
-EnvironmentFile=/home/alton/projects/agora/.env
-ExecStart=/home/alton/projects/agora/.venv/bin/agora-gui
+EnvironmentFile=/path/to/agora/.env
+ExecStart=/path/to/agora/.venv/bin/agora-gui
 Restart=on-failure
 RestartSec=5
 
@@ -560,8 +560,8 @@ After=network.target agora-postgres.service
 
 [Service]
 Type=simple
-EnvironmentFile=/home/alton/projects/agora/.env
-ExecStart=/home/alton/projects/agora/.venv/bin/agora-admin-mcp
+EnvironmentFile=/path/to/agora/.env
+ExecStart=/path/to/agora/.venv/bin/agora-admin-mcp
 Restart=on-failure
 
 [Install]
@@ -833,4 +833,3 @@ http://host.docker.internal:8002/healthz`.
 - `setup.sh` — References `python3.11` by name but the comment says "Check Python 3.12". Minor inconsistency. Also creates an older directory structure (`src/agora/{core,agents,mcp,cli,ui}`) that is missing `providers/`, `pm/`, `voice/`, `code/` directories added in later phases. The script is not harmful but is stale as an onboarding tool.
 - `.env.example` — Shows port 5432 in the DSN; `config.py` defaults to 5433 (the Docker host port). These are inconsistent. Update `.env.example` to use port 5433 to match the Docker Compose mapping.
 - `pyproject.toml:dependencies` — `aiosqlite>=0.20.0` is listed as a runtime dependency with the comment "Kept for potential fallback/migration". The migration is complete. Evaluate whether to remove it from runtime deps and keep only in `dev` or remove entirely. Keeping it inflates the install footprint.
-- `agora.desktop:Exec` and `agora.desktop:Icon` — Hardcoded to `/home/alton/projects/agora/`. If this file is ever shared, it will be broken for any other user. Document the hardcoding in the file itself and note that it requires editing before distribution.

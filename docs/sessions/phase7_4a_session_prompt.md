@@ -1,7 +1,7 @@
 # Phase 7.4a — Voice Shim Skeleton + Non-Voice Path
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Sub-phase:** 7.4a of the Phase 7 voice redesign (first half of the 7.4 split)
 **Estimated effort:** 1 session
 **Predecessor:** 7.3 (per-request `voice_mode` + event-driven consumer) — all merged at 1a1a7e0

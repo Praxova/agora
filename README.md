@@ -367,4 +367,4 @@ make agents         # agora agents
 
 ## License
 
-MIT
+Apache-2.0 — see [LICENSE](LICENSE). Copyright 2026 Praxova.

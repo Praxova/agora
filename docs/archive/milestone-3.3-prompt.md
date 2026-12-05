@@ -108,7 +108,7 @@ Add to the chat interface:
 - **QtAsyncio pattern:** Use `asyncio.ensure_future(self._some_coroutine())` from Qt signal handlers. This is the established pattern.
 - **Bus viewer refresh:** Consider a QTimer polling `bus.get_history()` every few seconds, or a signal-based approach where the bus emits notifications (would require modifying bus.py).
 - **The MainWindow's content area** uses QStackedWidget. New panels can be added alongside ChatWidgets, or use QDockWidget for floating/dockable panels.
-- **All file I/O goes through Desktop Commander or Filesystem MCP** — you're in a container, write files to my workstation at `/home/alton/projects/agora/`.
+- **All file I/O goes through Desktop Commander or Filesystem MCP** — you're in a container, write files to my workstation at `~/projects/agora/`.
 - **Lint/test after changes:** `ruff check src/ tests/` and `pytest tests/ -q`
 
 ## Project Structure

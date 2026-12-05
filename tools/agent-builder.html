@@ -117,16 +117,12 @@
 <script>
 const MCP_SERVERS = [
   { id: "agora-admin", name: "Agora Admin" },
-  { id: "bluewriter", name: "BlueWriter" },
-  { id: "bluewriter-git", name: "BlueWriter Git" },
   { id: "cloudflare-dns-analytics", name: "Cloudflare DNS Analytics" },
   { id: "cloudflare-docs", name: "Cloudflare Docs" },
   { id: "cloudflare-workers", name: "Cloudflare Workers" },
   { id: "desktop-commander", name: "Desktop Commander" },
   { id: "filesystem", name: "Filesystem" },
-  { id: "github", name: "GitHub-AltonLord" },
-  { id: "journalist-outreach", name: "Journalist Outreach" },
-  { id: "quantumbi", name: "QuantumBI" },
+  { id: "github", name: "GitHub" },
 ];
 
 const MODELS = [
@@ -135,13 +131,7 @@ const MODELS = [
   "claude-haiku-4-5-20251001",
 ];
 
-const EXISTING = [
-  { agent_id: "it-agent-dev-ops", name: "IT Agent Dev-Ops", description: "dev-ops", capabilities: ["Agora"], system_prompt: "", model: "claude-sonnet-4-5-20250929", mcp: ["agora-admin"] },
-  { agent_id: "it-agent-dev", name: "IT Agent Developer", description: "Development agent for the Lucid IT Agent project", capabilities: ["Python development (Griptape 1.9.0 framework)", ".NET/C# development (Blazor Server, .NET 8)", "ServiceNow REST API integration", "Active Directory operations and tooling", "IT helpdesk automation design"], system_prompt: "", model: "claude-sonnet-4-5-20250929", mcp: ["filesystem"] },
-  { agent_id: "marketing-manger", name: "Marketing Manager", description: "Owns branding, customer awareness, customer outreach and all things related to who we are as Praxova.", capabilities: ["wordsmith, communications, website management"], system_prompt: "", model: "claude-sonnet-4-5-20250929", mcp: [] },
-  { agent_id: "quantumbi-developer", name: "QuantumBI Developer", description: "Software Developer for the QuantumBI project.", capabilities: ["Python development", "SQL and database operations", "data pipeline implementation", "API development"], system_prompt: "", model: "claude-sonnet-4-5-20250929", mcp: ["quantumbi"] },
-  { agent_id: "quantumbi-engineer", name: "QuantumBI Engineering Manager", description: "Engineering Manager for the QuantumBI project.", capabilities: ["QuantumBI architecture", "business intelligence system design", "data pipeline architecture", "database design"], system_prompt: "", model: "claude-sonnet-4-5-20250929", mcp: ["quantumbi"] },
-];
+const EXISTING = [];
 
 let agents = [];
 let activeTab = 0;
@@ -258,6 +248,7 @@ function removeAgent(i) {
 function switchTab(i) { activeTab = i; render(); }
 
 function loadExisting() {
+  if (!EXISTING.length) { toast("No existing agents configured"); return; }
   agents = EXISTING.map(a => createAgent({ ...a, isExisting: true }));
   activeTab = 0; render();
   toast(`Loaded ${agents.length} existing agents`);

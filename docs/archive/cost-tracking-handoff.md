@@ -2,7 +2,7 @@
 
 ## Context
 
-Agora is a Linux-native multi-agent orchestration platform at `/home/alton/projects/agora`.
+Agora is a Linux-native multi-agent orchestration platform at `~/projects/agora`.
 All file I/O must use Desktop Commander or Filesystem MCP — never the container filesystem.
 
 ### Current State (as of 2026-02-12)

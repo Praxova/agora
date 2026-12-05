@@ -33,7 +33,7 @@ All 12 tables are present and verified in the running PostgreSQL instance.
 | Old `data/agora_pm.db` (SQLite) | ⚠️ Still exists | Can be deleted — not used |
 
 **IMPORTANT**: The agora-postgres container must be started with `docker compose up -d`
-from `/home/alton/projects/agora` before Agora can run. Add this to startup if needed.
+from `~/projects/agora` before Agora can run. Add this to startup if needed.
 
 ---
 
@@ -119,7 +119,7 @@ no yield points while tools ran sequentially.
 ## How to Start Agora Against PostgreSQL
 
 ```bash
-cd /home/alton/projects/agora
+cd /path/to/agora
 
 # Ensure Postgres is running
 docker compose up -d

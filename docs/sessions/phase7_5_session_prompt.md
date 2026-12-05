@@ -1,7 +1,7 @@
 # Phase 7.5 — Unmute Docker Stack
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Sub-phase:** 7.5 of the Phase 7 voice redesign (single session, no split)
 **Estimated effort:** 1 session — mostly research + Docker configuration + docs
 **Predecessor:** 7.4 (voice shim) — merged at 86c2518; the shim is callable via `agora voice-shim`

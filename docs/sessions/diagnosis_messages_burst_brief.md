@@ -1,7 +1,7 @@
 # Agora Diagnosis — The `/v1/messages` Burst ("the 200s")
 
 **Target session:** Fresh Claude Desktop session, **Sonnet 4.6** (gather + trace; mechanical hunt). **Do NOT render a verdict — report findings back to the architecture thread, which makes the benign-vs-burning-money call with Alton.** The previous explanation ("just health checks") was confidently wrong; this session's job is evidence, not reassurance.
-**Project:** Agora at `/home/alton/projects/agora/`.
+**Project:** Agora at `~/projects/agora/`.
 **File I/O:** Desktop Commander / Filesystem MCP only.
 **Priority:** Higher than the next Kerux increment. This is a possible money-leak and a known budget-gate-bypass class.
 

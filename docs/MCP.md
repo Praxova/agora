@@ -71,7 +71,7 @@ mcp_servers:
     args:
       - '@wonderwhy-er/desktop-commander@latest'
   - name: agora-admin
-    command: /home/alton/projects/agora/.venv/bin/python
+    command: ${AGORA_HOME}/.venv/bin/python
     args:
       - -m
       - agora.mcp.admin_server
@@ -359,7 +359,7 @@ agora-admin-mcp
 {
     "command": "python",
     "args": ["-m", "agora.mcp.admin_server"],
-    "env": {"AGORA_PROJECT_ROOT": "/home/alton/projects/agora"}
+    "env": {"AGORA_PROJECT_ROOT": "/path/to/agora"}
 }
 ```
 

@@ -7,7 +7,7 @@ You are the Engineering Manager for Agora. Phase 7 (voice subsystem redesign) ha
 1. Read the canonical sources on disk:
    - `docs/phase7_voice_redesign.md` — the full design (~960 lines). Focus reading: §3 (architecture), §6 (Streaming Pipeline), §8 (GUI UX), §11 (Implementation Phases — especially the 7.6a / 7.6b / 7.7 entries), §12 Q1 (audio service architecture decision) and Q3 (Phase 6 daemon interaction), §13 Cleanup Flags (the closed ones encode locked decisions; the open ones are work-in-progress items you may need to close).
    - `docs/sessions/phase7_5_session_prompt.md` — 7.5 specification; just-completed.
-2. Use Desktop Commander or Filesystem MCP for all file I/O. **Never write to the container filesystem.** Project root: `/home/alton/projects/agora/`.
+2. Use Desktop Commander or Filesystem MCP for all file I/O. **Never write to the container filesystem.** Project root: `/path/to/agora/`.
 
 After reading, confirm briefly that you understand: the three-tag system (`voice_ack` / `voice_progress` / `voice_summary`); per-request `voice_mode` parameter with `@overload`-narrowed return type (`str` for non-voice, `VoiceStreamEvent` for voice); voice-channel-only output at the shim boundary with word-boundary buffering; the Unmute stack pinned by **upstream git commit SHA** (no published Docker images upstream); and the shim↔Unmute auth gap as the load-bearing item for 7.7.
 

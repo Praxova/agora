@@ -1,7 +1,7 @@
 # Phase 7.6b-1 — GUI Control Surface
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Sub-phase:** 7.6b-1 of the Phase 7 voice redesign (first of a 2-session split for 7.6b)
 **Estimated effort:** 1 session
 **Predecessor:** 7.5 + 7.6 protocol spec; 7.6a-1 is **NOT** a hard dependency (7.6b-1 doesn't talk to the audio service yet)

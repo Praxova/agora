@@ -67,8 +67,8 @@ Example YAML for a code agent:
 agent_id: agora-programmer
 name: Agora Programmer
 runtime_type: code
-working_directory: /home/alton/projects/agora
-venv_path: /home/alton/projects/agora/.venv
+working_directory: /path/to/agora
+venv_path: /path/to/agora/.venv
 model: claude-sonnet-4-6
 max_tokens: 16384
 system_prompt: "You are the Programmer for the Agora platform..."

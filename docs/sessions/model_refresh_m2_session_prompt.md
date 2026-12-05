@@ -1,7 +1,7 @@
 # Model Refresh M2 — Code Defaults, Single-Source Model List, New-Model Compat Check
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Series:** M2 of the model-refresh trio
 **Estimated effort:** 1 session, single commit
 **Predecessor:** M1 (usage pricing integrity) — must be merged first.

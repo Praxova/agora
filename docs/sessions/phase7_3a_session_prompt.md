@@ -1,7 +1,7 @@
 # Phase 7.3a — Runtime: Per-Request voice_mode + VoiceStreamEvent Emission
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Sub-phase:** 7.3a of the Phase 7 voice redesign (7.3 split into 7.3a runtime / 7.3b chat widget)
 **Estimated effort:** 1–2 sessions (state machine meets the real tool-use loop)
 **Predecessor:** 7.1 (parser, frozen), 7.2 (system prompt, done)

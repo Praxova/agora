@@ -3,8 +3,8 @@
 ## Context
 
 Read these files first to understand the current codebase:
-- `/home/alton/projects/agora/docs/design/v2-dual-stream-voice.md` (feature design)
-- `/home/alton/projects/agora/CLAUDE.md` (coding standards)
+- `~/projects/agora/docs/design/v2-dual-stream-voice.md` (feature design)
+- `~/projects/agora/CLAUDE.md` (coding standards)
 
 The feature adds "dual-stream" voice output: when TTS is enabled, agents produce
 a full written response for the screen AND a brief spoken summary for TTS. The
@@ -98,7 +98,7 @@ Add tests to `tests/unit/test_voice.py` (or create a new
 
 ### Verification
 ```bash
-cd /home/alton/projects/agora
+cd /path/to/agora
 python -m pytest tests/unit/test_voice_dual_stream.py -v
 ```
 
@@ -212,7 +212,7 @@ Add to `tests/unit/test_voice_dual_stream.py`:
 
 ### Verification
 ```bash
-cd /home/alton/projects/agora
+cd /path/to/agora
 python -m pytest tests/unit/test_voice_dual_stream.py -v
 ```
 
@@ -258,7 +258,7 @@ results. No major code changes — this is testing and tuning.
 ### Verification
 ```bash
 # Run all dual-stream voice tests
-cd /home/alton/projects/agora
+cd /path/to/agora
 python -m pytest tests/unit/test_voice_dual_stream.py -v
 
 # Run full test suite to confirm no regressions

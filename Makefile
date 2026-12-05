@@ -1,16 +1,34 @@
+# Copyright 2026 Praxova
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # Agora — development shortcuts
 # Usage: make test, make lint, make chat, etc.
 
-.PHONY: test test-quick test-integration lint lint-fix type-check clean chat status agents bus reinstall voice-compliance voice-stress
+.PHONY: install-desktop test test-quick test-integration lint lint-fix type-check clean chat status agents bus reinstall voice-compliance voice-stress
 
 # Override PYTHONPATH to avoid ROS plugin conflicts
 export PYTHONPATH :=
 
+# Qt tests must not open real windows / QtWebEngine on the desktop session
+# (an unset display or GPU context can abort the interpreter).
+export QT_QPA_PLATFORM := offscreen
+
 test:
-	cd /home/alton/projects/agora && .venv/bin/python -m pytest tests/ -v
+	.venv/bin/python -m pytest tests/ -v
 
 test-quick:
-	cd /home/alton/projects/agora && .venv/bin/python -m pytest tests/ -q
+	.venv/bin/python -m pytest tests/ -q
 
 # Phase 7.7c — live-stack integration tests. Requires Postgres + voice
 # shim + Unmute Docker stack to be up. The PYTHONPATH empty-assignment
@@ -18,23 +36,22 @@ test-quick:
 # leak from /opt/ros/humble so the pytest plugin loader doesn't trip
 # on incompatible hooks (cf. `pyproject.toml` addopts).
 test-integration:
-	cd /home/alton/projects/agora && \
-		.venv/bin/python -m pytest tests/integration -m integration -v $(ARGS)
+	.venv/bin/python -m pytest tests/integration -m integration -v $(ARGS)
 
 voice-compliance:
-	cd /home/alton/projects/agora && .venv/bin/python scripts/voice_compliance.py
+	.venv/bin/python scripts/voice_compliance.py
 
 voice-stress:
-	cd /home/alton/projects/agora && .venv/bin/python scripts/voice_stress.py
+	.venv/bin/python scripts/voice_stress.py
 
 lint:
-	cd /home/alton/projects/agora && .venv/bin/python -m ruff check src/ tests/
+	.venv/bin/python -m ruff check src/ tests/
 
 lint-fix:
-	cd /home/alton/projects/agora && .venv/bin/python -m ruff check --fix src/ tests/
+	.venv/bin/python -m ruff check --fix src/ tests/
 
 type-check:
-	cd /home/alton/projects/agora && .venv/bin/python -m mypy src/agora/
+	.venv/bin/python -m mypy src/agora/
 
 clean:
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
@@ -57,3 +74,9 @@ agents:
 
 bus:
 	.venv/bin/agora bus list
+
+# Install the desktop launcher with this checkout's path filled in.
+install-desktop:
+	mkdir -p $(HOME)/.local/share/applications
+	sed "s|@AGORA_DIR@|$(CURDIR)|g" agora.desktop > $(HOME)/.local/share/applications/agora.desktop
+	@echo "Installed $(HOME)/.local/share/applications/agora.desktop"

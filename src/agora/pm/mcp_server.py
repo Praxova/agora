@@ -1,7 +1,21 @@
+# Copyright 2026 Praxova
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Agora PM MCP Server — Project management via MCP for Praxova.
 
 A standalone MCP server that exposes task, milestone, note, and report
-management tools for the Agora, IT Agent, and QuantumBI projects.
+management tools for multi-project work (Agora and any projects you add).
 
 The Project Manager agent uses these tools to organize work, track progress,
 and generate status reports.
@@ -56,8 +70,8 @@ mcp = FastMCP(
     "agora-pm",
     instructions=(
         "Project management for Praxova. Create and manage tasks, "
-        "milestones, and status reports across Agora, IT Agent, and "
-        "QuantumBI projects."
+        "milestones, and status reports across Agora and any projects "
+        "you add."
     ),
 )
 
@@ -80,7 +94,7 @@ async def pm_create_milestone(
     Auto-generates milestone IDs like AGORA-M1, ITA-M2, etc.
 
     Args:
-        project_id: The project this milestone belongs to ('agora-dev', 'it-agent', 'quantumbi').
+        project_id: The project this milestone belongs to (e.g. 'agora-dev').
         name: Milestone name (e.g., 'Phase 5: Polish & Voice').
         description: Detailed description of what this milestone delivers.
         target_date: Optional target completion date in YYYY-MM-DD format.
@@ -208,7 +222,7 @@ async def pm_create_task(
     Automatically generates a project-prefixed ID (e.g., AGORA-014, ITA-003).
 
     Args:
-        project_id: The project this task belongs to ('agora-dev', 'it-agent', 'quantumbi').
+        project_id: The project this task belongs to (e.g. 'agora-dev').
         title: Brief task title.
         description: Detailed description of the work.
         milestone_id: Optional milestone to assign this task to.

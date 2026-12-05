@@ -1,4 +1,18 @@
 #!/usr/bin/env python3
+# Copyright 2026 Praxova
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Voice-tag compliance harness for Phase 7.7c.
 
 Drives the **shim directly** with scripted prompts (skipping the STT
@@ -10,7 +24,7 @@ Per the 7.7c prompt's locked decisions:
 
 - **3 agents × 5 prompts** — 15 runs total.
 - Agents: ``agora-engineering-manager``, ``agora-programmer``,
-  ``marketing-manager`` (representative spread of voice + tool patterns).
+  ``tool-proxy`` (representative spread of voice + tool patterns).
 - Prompts: 2 single-turn (no tool calls), 2 multi-turn (one tool
   call each), 1 multi-turn (>= 3 tool calls — exercises
   ``voice_progress``).
@@ -55,7 +69,7 @@ _SHIM_KEY = os.environ.get("AGORA_VOICE_SHIM_API_KEY", "")
 _AGENTS = [
     "agora-engineering-manager",
     "agora-programmer",
-    "marketing-manager",
+    "tool-proxy",
 ]
 
 # Prompt mix per locked decision — single-turn, single-tool,

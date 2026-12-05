@@ -26,7 +26,7 @@ src/agora/pm/
 └── mcp_server.py        # FastMCP server wrapping the manager (~350 lines)
 ```
 
-**Database location:** `/home/alton/projects/agora/data/agora_pm.db`  
+**Database location:** `/path/to/agora/data/agora_pm.db`  
 (Separate from `agora.db` — the PM system is a self-contained module.)
 
 **Transport:** stdio (same as admin_server)

@@ -41,7 +41,7 @@ settings:
 #
 #   source_type:     discord
 #   source_instance: "1234567890"     # the channel ID above
-#   agent_id:        bluewriter-em
+#   agent_id:        my-product-em
 #   priority:        100
 #   active:          true
 #

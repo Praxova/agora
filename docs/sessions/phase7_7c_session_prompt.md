@@ -1,7 +1,7 @@
 # Phase 7.7c — E2E Test + Latency + Compliance + Tuning + Polish
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Sub-phase:** 7.7c of the Phase 7 voice redesign (third of three sessions for 7.7; closes Phase 7)
 **Estimated effort:** 1–2 sessions (split if tuning surfaces real issues — see "Stop and discuss" below)
 **Predecessor:** 7.7a (auth gap closed) + 7.7b (per-agent voice YAML hygiene) — both must be merged first

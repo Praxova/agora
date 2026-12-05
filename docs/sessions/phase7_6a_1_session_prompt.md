@@ -1,7 +1,7 @@
 # Phase 7.6a-1 — Audio I/O Service Scaffolding
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Sub-phase:** 7.6a-1 of the Phase 7 voice redesign (first of a 2-session split for 7.6a)
 **Estimated effort:** 1 session
 **Predecessor:** 7.5 (Unmute Docker stack) merged at `c838688`; protocol spec at `docs/phase7_voice_audio_protocol.md`

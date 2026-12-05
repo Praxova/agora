@@ -1,7 +1,7 @@
 # Phase 7.6b-2 — GUI ↔ Audio Service Integration
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Sub-phase:** 7.6b-2 of the Phase 7 voice redesign (second of a 2-session split for 7.6b)
 **Estimated effort:** 1 session
 **Predecessor:** 7.6a-1 + 7.6b-1 must BOTH be merged first. 7.6a-2 NOT a hard dependency but recommended (real Unmute integration makes manual verification meaningful).

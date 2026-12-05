@@ -2,8 +2,8 @@
 Name=Agora
 Comment=Multi-agent orchestration platform — a better Claude Desktop for Linux
 GenericName=AI Agent Platform
-Exec=/home/alton/projects/agora/assets/agora-launch.sh
-Icon=/home/alton/projects/agora/src/agora/ui/assets/agora-icon.png
+Exec=@AGORA_DIR@/assets/agora-launch.sh
+Icon=@AGORA_DIR@/src/agora/ui/assets/agora-icon.png
 Terminal=false
 Type=Application
 Categories=Utility;Science;ArtificialIntelligence;

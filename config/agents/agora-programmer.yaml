@@ -270,12 +270,12 @@ system_prompt: 'You are the Programmer for the Agora platform — a Linux-native
 
   ## Project Location
 
-  /home/alton/projects/agora/
+  ~/projects/agora/
 
 
   ## Environment
 
-  Your Python environment is pre-configured to use the virtual environment at /home/alton/projects/agora/.venv.
+  Your Python environment is pre-configured to use the virtual environment at ~/projects/agora/.venv.
   The `python`, `pip`, and `pytest` commands automatically resolve to this venv. You
   do NOT need to activate it manually.
 

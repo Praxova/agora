@@ -1,7 +1,7 @@
 # Agora Fix — Health-Check Cost Leak (Option B) + Shutdown Timer Stop
 
 **Target session:** Claude Code (in-codebase; this is surgical Agora work close to existing GUI/provider code — Code's deep-codebase grounding is the right fit, not greenfield Desktop).
-**Project:** Agora at `/home/alton/projects/agora/`.
+**Project:** Agora at `~/projects/agora/`.
 **File I/O:** Desktop Commander / Filesystem MCP only. Never write to the container FS.
 **Predecessor context:** diagnosis report in `docs/sessions/diagnosis_messages_burst_brief.md` (the findings) and `BACKLOG.md` → "Unmetered Anthropic API Exits" (the invariant this serves). Read both first.
 **Effort:** 1 session, 1–2 commits (the two halves are safely independent; commit separately).

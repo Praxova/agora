@@ -1,3 +1,17 @@
+# Copyright 2026 Praxova
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Tests for Result Consolidator (autoDream-inspired validation).
 
 Tests preflight checks, response parsing, LLM call integration,
@@ -6,7 +20,7 @@ and the daemon's consolidation pipeline.
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -207,7 +221,7 @@ class TestConsolidateWithMockedLLM:
         )
         with patch("agora.core.consolidator.httpx.AsyncClient") as MockClient:
             mock_instance = AsyncMock()
-            mock_resp = AsyncMock()
+            mock_resp = MagicMock()
             mock_resp.json.return_value = {"response": mock_response}
             mock_resp.raise_for_status = lambda: None
             mock_instance.post.return_value = mock_resp
@@ -256,7 +270,7 @@ class TestConsolidateWithMockedLLM:
         )
         with patch("agora.core.consolidator.httpx.AsyncClient") as MockClient:
             mock_instance = AsyncMock()
-            mock_resp = AsyncMock()
+            mock_resp = MagicMock()
             mock_resp.json.return_value = {"response": mock_response}
             mock_resp.raise_for_status = lambda: None
             mock_instance.post.return_value = mock_resp

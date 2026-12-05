@@ -1,7 +1,7 @@
 # Claude Code — Quick Investigation: Does the Agora Orchestrator Inject Its Own System Prompt?
 
 **Target session:** Claude Code (in the **Agora** repo — this is an Agora-side question, close to the code). Sonnet is fine; this is a focused source-reading task.
-**Project:** Agora at `/home/alton/projects/agora/`.
+**Project:** Agora at `~/projects/agora/`.
 **Effort:** small — read + report. No code changes.
 **Why this matters (context):** Kerux R1.2 is building `consult_claude`, which sends a request to the Agora voice shim (port 8002) → orchestrator → Claude. Kerux wants to prepend a short **Claude-facing voice instruction** ("reply in one or two short plain spoken sentences, no markdown/lists/code") so Claude's answer is voice-appropriate. **The open question: when a request hits the shim, does the orchestrator inject/override the system prompt with the target agent's own persona — or does it pass the caller's messages (including any system message) through?** The answer determines where Kerux must put its voice instruction:
 - If the orchestrator **passes the system message through** → Kerux's preamble works as a system message, simple.

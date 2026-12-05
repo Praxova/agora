@@ -104,7 +104,7 @@ A small read-only card in the header area, and the operational
 trigger for gate training made visible:
 
 - Path from `AGORA_KERUX_CORPUS_PATH`, default
-  `/home/alton/projects/kerux/data/decision_log.jsonl`. Read-only,
+  `~/projects/kerux/data/decision_log.jsonl`. Read-only,
   cross-repo file read is acceptable and deliberate.
 - Parse on refresh with mtime caching (full parse is fine at current
   sizes; keep it off the Qt thread via the async load path). Show:

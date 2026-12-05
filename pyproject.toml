@@ -7,10 +7,10 @@ name = "agora"
 version = "0.1.0"
 description = "Linux-native multi-agent orchestration platform for Claude"
 readme = "README.md"
-license = {text = "MIT"}
+license = {text = "Apache-2.0"}
 requires-python = ">=3.11"
 authors = [
-    {name = "Alton", email = "alton@praxova.com"},
+    {name = "Praxova", email = "alton@praxova.com"},
 ]
 
 dependencies = [

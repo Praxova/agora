@@ -2,8 +2,8 @@
 Type=Application
 Name=Agora
 Comment=Linux-native multi-agent orchestration platform for Claude
-Exec=/home/alton/projects/agora/.venv/bin/agora-gui
-Icon=/home/alton/projects/agora/src/agora/ui/assets/agora-icon.png
+Exec=@AGORA_DIR@/.venv/bin/agora-gui
+Icon=@AGORA_DIR@/src/agora/ui/assets/agora-icon.png
 Terminal=false
 Categories=Development;Utility;
 Keywords=AI;Claude;Agent;Chat;

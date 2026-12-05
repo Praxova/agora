@@ -1,3 +1,17 @@
+# Copyright 2026 Praxova
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Agent Wizard — GUI dialogs for creating and deleting agents.
 
 Provides:
@@ -121,7 +135,7 @@ class _IdentityPage(QWizardPage):
 
         # Agent ID (auto-generated, editable)
         self._agent_id = QLineEdit()
-        self._agent_id.setPlaceholderText("e.g. marketing-manager")
+        self._agent_id.setPlaceholderText("e.g. code-reviewer")
         self._agent_id.setToolTip(
             "Unique identifier. Auto-generated from name, but you can edit it."
         )
@@ -227,7 +241,7 @@ class _RuntimePage(QWizardPage):
         code_layout = QFormLayout(self._code_group)
 
         self._working_dir = QLineEdit()
-        self._working_dir.setPlaceholderText("/home/alton/projects/my-project")
+        self._working_dir.setPlaceholderText("/path/to/my-project")
         browse_dir_btn = QPushButton("Browse...")
         browse_dir_btn.setFixedWidth(80)
         browse_dir_btn.clicked.connect(self._browse_working_dir)
@@ -237,7 +251,7 @@ class _RuntimePage(QWizardPage):
         code_layout.addRow("Working Directory:", dir_row)
 
         self._venv_path = QLineEdit()
-        self._venv_path.setPlaceholderText("/home/alton/projects/my-project/.venv")
+        self._venv_path.setPlaceholderText("/path/to/my-project/.venv")
         browse_venv_btn = QPushButton("Browse...")
         browse_venv_btn.setFixedWidth(80)
         browse_venv_btn.clicked.connect(self._browse_venv)
@@ -264,7 +278,7 @@ class _RuntimePage(QWizardPage):
 
     def _browse_working_dir(self) -> None:
         path = QFileDialog.getExistingDirectory(
-            self, "Select Working Directory", "/home/alton/projects"
+            self, "Select Working Directory", str(Path.home() / "projects")
         )
         if path:
             self._working_dir.setText(path)
@@ -275,7 +289,7 @@ class _RuntimePage(QWizardPage):
 
     def _browse_venv(self) -> None:
         path = QFileDialog.getExistingDirectory(
-            self, "Select Python Venv", self._working_dir.text() or "/home/alton"
+            self, "Select Python Venv", self._working_dir.text() or str(Path.home())
         )
         if path:
             self._venv_path.setText(path)

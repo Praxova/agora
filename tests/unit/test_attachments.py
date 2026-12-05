@@ -1,3 +1,17 @@
+# Copyright 2026 Praxova
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Tests for AttachmentManager — file storage and content block assembly."""
 
 from __future__ import annotations
@@ -62,7 +76,7 @@ class TestValidation:
 
     def test_validate_unsupported_type(self, tmp_path):
         mgr = AttachmentManager(tmp_path)
-        att = _make_attachment(media_type="text/plain")
+        att = _make_attachment(media_type="application/x-msdownload")
         error = mgr.validate(att)
         assert error is not None
         assert "Unsupported file type" in error
@@ -106,7 +120,7 @@ class TestValidation:
     def test_validate_batch_catches_individual_error(self, tmp_path):
         mgr = AttachmentManager(tmp_path)
         good = _make_attachment()
-        bad = _make_attachment(media_type="text/plain")
+        bad = _make_attachment(media_type="application/x-msdownload")
         error = mgr.validate_batch([good, bad])
         assert error is not None
         assert "Unsupported" in error
@@ -176,7 +190,7 @@ class TestSave:
 
     def test_save_rejects_invalid(self, tmp_path):
         mgr = AttachmentManager(tmp_path)
-        att = _make_attachment(media_type="text/plain")
+        att = _make_attachment(media_type="application/x-msdownload")
         with pytest.raises(ValueError, match="Unsupported"):
             mgr.save("agent-d", "turn01", [att])
 

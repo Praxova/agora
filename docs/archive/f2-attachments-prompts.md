@@ -13,7 +13,7 @@ that unblocks weekend work. Prompt 4 is polish.
 
 ### Context
 
-Agora is a Linux-native multi-agent orchestration platform at `/home/alton/projects/agora`.
+Agora is a Linux-native multi-agent orchestration platform at `~/projects/agora`.
 All file I/O must use Desktop Commander or Filesystem MCP — never the container filesystem.
 
 The full design spec is at `docs/design/f2-file-attachments.md`. Read it first.
@@ -178,7 +178,7 @@ Use `tmp_path` pytest fixture for the data directory.
 ### Verification
 
 ```bash
-cd /home/alton/projects/agora
+cd /path/to/agora
 python -m pytest tests/unit/test_attachments.py -v
 ```
 
@@ -190,7 +190,7 @@ All tests should pass. No existing tests should be affected.
 
 ### Context
 
-Agora is a Linux-native multi-agent orchestration platform at `/home/alton/projects/agora`.
+Agora is a Linux-native multi-agent orchestration platform at `~/projects/agora`.
 All file I/O must use Desktop Commander or Filesystem MCP — never the container filesystem.
 
 **Prompt 1 is complete.** The `AttachmentManager` class exists at
@@ -306,7 +306,7 @@ Use `tmp_path` for the data directory. Mock the Anthropic client as existing tes
 ### Verification
 
 ```bash
-cd /home/alton/projects/agora
+cd /path/to/agora
 python -m pytest tests/unit/test_runtime.py -v
 python -m pytest tests/unit/test_attachments.py -v
 ```
@@ -319,7 +319,7 @@ All tests should pass. No existing tests should break.
 
 ### Context
 
-Agora is a Linux-native multi-agent orchestration platform at `/home/alton/projects/agora`.
+Agora is a Linux-native multi-agent orchestration platform at `~/projects/agora`.
 All file I/O must use Desktop Commander or Filesystem MCP — never the container filesystem.
 
 **Prompts 1-2 are complete.** The backend is ready:
@@ -482,7 +482,7 @@ def _add_image_from_base64(self, base64_data: str, media_type: str) -> None:
 ### Verification
 
 Manual testing (this is UI work):
-1. Launch Agora: `cd /home/alton/projects/agora && python -m agora.ui.app`
+1. Launch Agora: `cd /path/to/agora && python -m agora.ui.app`
 2. Open any agent chat
 3. Take a screenshot (e.g., `gnome-screenshot -c` for clipboard)
 4. Ctrl+V in the chat input → should see thumbnail in preview strip
@@ -501,7 +501,7 @@ python -m pytest tests/ -v --ignore=tests/integration
 
 ### Context
 
-Agora is a Linux-native multi-agent orchestration platform at `/home/alton/projects/agora`.
+Agora is a Linux-native multi-agent orchestration platform at `~/projects/agora`.
 All file I/O must use Desktop Commander or Filesystem MCP — never the container filesystem.
 
 **Prompts 1-3 are complete.** File attachments are functional: users can paste
@@ -593,7 +593,7 @@ V2 provider interface design. Supports PNG, JPEG, GIF, WebP, PDF.
 #### E. Verify Full Test Suite
 
 ```bash
-cd /home/alton/projects/agora
+cd /path/to/agora
 python -m pytest tests/ -v --ignore=tests/integration
 python -m pytest tests/integration/test_attachments_e2e.py -v
 ```

@@ -110,7 +110,7 @@ Connect Alton's existing Whisper (STT) and Kokoro (TTS) services:
 
 ## Technical Notes
 
-- **All file I/O goes through Desktop Commander or Filesystem MCP** — you're in a container, write files to my workstation at `/home/alton/projects/agora/`.
+- **All file I/O goes through Desktop Commander or Filesystem MCP** — you're in a container, write files to my workstation at `~/projects/agora/`.
 - **Lint/test after changes:** `.venv/bin/ruff check src/ tests/` and `.venv/bin/pytest tests/ -q`
 - **All new widgets go in `src/agora/ui/widgets/`**
 - **QtAsyncio pattern:** Use `asyncio.ensure_future(self._some_coroutine())` from Qt signal handlers

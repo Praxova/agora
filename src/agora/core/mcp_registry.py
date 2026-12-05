@@ -1,3 +1,17 @@
+# Copyright 2026 Praxova
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """MCP Server Registry — central catalog of reusable MCP server templates.
 
 Provides CRUD operations for MCP server entries and a test-connection
@@ -11,6 +25,7 @@ import asyncio
 import json
 import logging
 import re
+from pathlib import Path
 import threading
 
 from agora.core.database import Database
@@ -22,7 +37,28 @@ logger = logging.getLogger(__name__)
 _ENV_VAR_RE = re.compile(r"\$\{(\w+)\}")
 
 
-def expand_env_vars(value: str, *, strict: bool, label: str = "") -> str:
+def launch_defaults() -> dict[str, str]:
+    """Fallback values for ``${VAR}`` references in stdio command/args.
+
+    ``AGORA_HOME`` resolves to ``$AGORA_PROJECT_ROOT`` when set, else the
+    checkout this package is installed from (editable installs), so
+    shipped agent configs need no machine-specific absolute paths.
+    """
+    import os
+
+    root = os.environ.get("AGORA_PROJECT_ROOT") or str(
+        Path(__file__).resolve().parents[3]
+    )
+    return {"AGORA_HOME": root}
+
+
+def expand_env_vars(
+    value: str,
+    *,
+    strict: bool,
+    label: str = "",
+    defaults: dict[str, str] | None = None,
+) -> str:
     """Expand ``${VAR}`` references in ``value`` from ``os.environ``.
 
     When ``strict`` (used for url resolution), an unresolved ``${VAR}``
@@ -39,6 +75,8 @@ def expand_env_vars(value: str, *, strict: bool, label: str = "") -> str:
     def _sub(m: re.Match) -> str:
         name = m.group(1)
         got = os.environ.get(name)
+        if got is None and defaults:
+            got = defaults.get(name)
         if got is None:
             unresolved.append(name)
             return m.group(0)

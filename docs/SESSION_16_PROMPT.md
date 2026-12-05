@@ -6,7 +6,7 @@
 
 **File access:** Use the Filesystem MCP or Desktop Commander MCP for all file reads and writes. Do NOT write to the local container filesystem.
 
-**Project root:** `/home/alton/projects/agora`
+**Project root:** `/path/to/agora`
 
 ---
 
@@ -210,7 +210,7 @@ This file exists at `tests/test_usage.py` (not in `tests/unit/`). Check if `test
 After completing all categories above:
 
 ```bash
-cd /home/alton/projects/agora
+cd /path/to/agora
 source .venv/bin/activate
 
 # 1. Confirm no remaining aiosqlite references in source

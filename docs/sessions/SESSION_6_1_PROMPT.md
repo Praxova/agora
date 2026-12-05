@@ -12,7 +12,7 @@ Agora is a Linux-native multi-agent orchestration platform. We are adding Phase 
 
 **The full design doc is at:** `docs/HYBRID_ARCHITECTURE.md`
 
-**Project root:** `/home/alton/projects/agora`  
+**Project root:** `/path/to/agora`  
 **Python venv:** `.venv` (activate with `source .venv/bin/activate`)  
 **Test command:** `python -m pytest tests/unit/test_hybrid.py -v`  
 **Full test suite:** `make test` (must still pass — 397+ existing tests)

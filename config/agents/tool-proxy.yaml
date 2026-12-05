@@ -118,5 +118,5 @@ mcp_servers:
     args:
       - -y
       - '@modelcontextprotocol/server-filesystem'
-      - /home/alton/projects
-      - /home/alton/Documents
+      - ~/projects
+      - ${HOME}/Documents

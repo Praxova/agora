@@ -2,9 +2,9 @@ Agora: Event Watcher Service — New Sprint
 I need to design and build an event watcher service for the Agora multi-agent platform. This is a background service that polls external sources (initially Microsoft 365 email and Discord) on a schedule and injects events into the Agora message bus when something relevant arrives, waking up the appropriate agent autonomously without human involvement.
 Current state relevant to this sprint:
 
-Agora is at /home/alton/projects/agora
+Agora is at ~/projects/agora
 Microsoft 365 email is working via elyxlz/microsoft-mcp (local clone at ~/projects/microsoft-mcp), using cached device-code tokens in ~/.microsoft_mcp_token_cache.json
-Discord is handled by a discord-bridge service (check /home/alton/projects/agora/services/discord_bridge/ for its current implementation — it may already have event listening capability)
+Discord is handled by a discord-bridge service (check ~/projects/agora/services/discord_bridge/ for its current implementation — it may already have event listening capability)
 The Agora message bus is SQLite-backed with async delivery — bus messages trigger agent responses
 The platform uses asyncio throughout, PySide6/Qt6 for GUI, aiosqlite for DB
 

@@ -1,4 +1,18 @@
 #!/usr/bin/env python3
+# Copyright 2026 Praxova
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Populate the MCP registry from the canonical server definitions.
 
 This script re-creates the mcp_registry table contents from the known set of
@@ -6,7 +20,7 @@ MCP servers used across all Agora agents.  Run it after a database wipe to
 restore the registry.
 
 Usage:
-    cd /home/alton/projects/agora
+    cd /path/to/agora
     source .venv/bin/activate
     python scripts/populate_mcp_registry.py
 
@@ -32,7 +46,7 @@ REGISTRY: list[dict] = [
             "queries, and platform management tools.  Required by all agents that "
             "need inter-agent communication."
         ),
-        "command": "/home/alton/projects/agora/.venv/bin/python",
+        "command": "${AGORA_HOME}/.venv/bin/python",
         "args": ["-m", "agora.mcp.admin_server"],
         "env": {},
         "transport": "stdio",
@@ -45,7 +59,7 @@ REGISTRY: list[dict] = [
             "pm_dashboard, and related tools for milestone/task tracking across all "
             "Praxova projects."
         ),
-        "command": "/home/alton/projects/agora/.venv/bin/python",
+        "command": "${AGORA_HOME}/.venv/bin/python",
         "args": ["-m", "agora.pm.mcp_server"],
         "env": {},
         "transport": "stdio",
@@ -102,32 +116,6 @@ REGISTRY: list[dict] = [
         "transport": "stdio",
     },
     {
-        "registry_id": "bluewriter",
-        "name": "BlueWriter",
-        "description": (
-            "BlueWriter application MCP server.  Provides 46 tools across 6 categories "
-            "for programmatic control of the BlueWriter fiction writing application.  "
-            "Requires BlueWriter to be running and the venv to exist at /fast/BlueWriter/venv."
-        ),
-        "command": "/fast/BlueWriter/venv/bin/python",
-        "args": ["-m", "bluewriter_mcp.bluewriter_server"],
-        "env": {"PYTHONPATH": "/fast/BlueWriter"},
-        "transport": "stdio",
-    },
-    {
-        "registry_id": "quantumbi",
-        "name": "QuantumBI",
-        "description": (
-            "QuantumBI VR visualization MCP server.  Provides tools to create and "
-            "control 3D data visualizations in the QuantumBI Unreal Engine application "
-            "running on Meta Quest 3.  Requires the UE5 app to be running."
-        ),
-        "command": "python3",
-        "args": ["/fast/MCP/quantumbi_mcp_server.py"],
-        "env": {},
-        "transport": "stdio",
-    },
-    {
         "registry_id": "imagegen",
         "name": "Image Generation",
         "description": (
@@ -135,25 +123,12 @@ REGISTRY: list[dict] = [
             "images to the agent's workspace.  Requires OPENAI_API_KEY and SAVE_DIR "
             "environment variables."
         ),
-        "command": "/home/alton/projects/agora/scripts/imagegen-mcp-wrapper.sh",
+        "command": "${AGORA_HOME}/scripts/imagegen-mcp-wrapper.sh",
         "args": [],
         "env": {
             "OPENAI_API_KEY": "${OPENAI_API_KEY}",
             "SAVE_DIR": "${SAVE_DIR}",
         },
-        "transport": "stdio",
-    },
-    {
-        "registry_id": "journalist-outreach",
-        "name": "Journalist Outreach",
-        "description": (
-            "Journalist and media contact database MCP server.  Provides tools for "
-            "PR campaigns, journalist lookup, and outreach tracking.  "
-            "Requires the journalist_db package at /home/alton/projects/journalist_db."
-        ),
-        "command": "/home/alton/projects/journalist_db/.venv/bin/python",
-        "args": ["-m", "journalist_db.mcp_server"],
-        "env": {"JOURNALIST_DB_PATH": "${JOURNALIST_DB_PATH}"},
         "transport": "stdio",
     },
     {

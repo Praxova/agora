@@ -1,3 +1,17 @@
+# Copyright 2026 Praxova
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Mission Control — observability + control surface over the daemon stack.
 
 The one North-Star piece of the event-driven daemon architecture that
@@ -69,7 +83,9 @@ _TERMINAL_STATUSES: frozenset[str] = frozenset({
 
 # Shadow-corpus (gate-2 training data) — env override + default path.
 CORPUS_PATH_ENV_VAR = "AGORA_KERUX_CORPUS_PATH"
-DEFAULT_CORPUS_PATH = "/home/alton/projects/kerux/data/decision_log.jsonl"
+DEFAULT_CORPUS_PATH = str(
+    Path.home() / "projects" / "kerux" / "data" / "decision_log.jsonl"
+)
 
 # The gate-2 verdicts that count toward the LOCAL/ESCALATE split. Other
 # gate-2 verdicts (if any) are ignored in the ratio but still counted in

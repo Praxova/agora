@@ -33,6 +33,10 @@ config/adapters/*.yaml
 .env
 .env.local
 
+# Claude Code: shared project settings (.claude/settings.json) are tracked;
+# per-developer overrides are not.
+.claude/settings.local.json
+
 # OS
 .DS_Store
 Thumbs.db

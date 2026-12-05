@@ -16,7 +16,7 @@ Agora's hybrid cloud/local tool execution is fully wired:
 
 This session adds GUI support so users can see hybrid execution status, monitor task progress, and configure hybrid settings.
 
-**Project root:** `/home/alton/projects/agora`  
+**Project root:** `/path/to/agora`  
 **GUI entry point:** `agora gui` (launches `src/agora/ui/app.py`)  
 
 ---

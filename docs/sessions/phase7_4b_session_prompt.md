@@ -1,7 +1,7 @@
 # Phase 7.4b — Voice-Mode Translation + Cancellation
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Sub-phase:** 7.4b of the Phase 7 voice redesign (second half of the 7.4 split)
 **Estimated effort:** 1 session
 **Predecessor:** 7.4a (shim skeleton, non-voice path, auth, CLI) — **must be merged and validated before starting this**

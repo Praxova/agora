@@ -5,10 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=alton
-WorkingDirectory=/home/alton/projects/agora
-EnvironmentFile=/home/alton/projects/agora/services/discord_bridge/.env
-ExecStart=/home/alton/projects/agora/.venv/bin/python -m services.discord_bridge.bridge_service
+# Edit User= and the paths below for your install (%h = home of the User=)
+User=CHANGE_ME
+WorkingDirectory=%h/projects/agora
+EnvironmentFile=%h/projects/agora/services/discord_bridge/.env
+ExecStart=%h/projects/agora/.venv/bin/python -m services.discord_bridge.bridge_service
 Restart=on-failure
 RestartSec=10
 StandardOutput=journal

@@ -1,7 +1,7 @@
 # Phase 7.3b — Chat Widget: Event-Driven Voice Consumer
 
 **Target session:** Claude Code
-**Project:** Agora at `/home/alton/projects/agora/`
+**Project:** Agora at `~/projects/agora/`
 **Sub-phase:** 7.3b of the Phase 7 voice redesign (second half of the 7.3 split)
 **Estimated effort:** 1–2 sessions (Qt event-loop coordination is the hard part)
 **Predecessor:** 7.3a (runtime per-request `voice_mode` + `VoiceStreamEvent` emission) — **must be merged and validated before starting this**

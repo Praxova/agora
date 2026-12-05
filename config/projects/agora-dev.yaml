@@ -4,6 +4,4 @@ description: "Agora \u2014 Linux-native multi-agent orchestration platform. The 
   \ we're all running on. Python, FastAPI, WebSockets, MCP, Claude API."
 agent_ids:
 - agora-engineering-manager
-- it-agent-dev-ops
 - agora-programmer
-- marketing-manager

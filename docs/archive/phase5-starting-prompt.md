@@ -6,7 +6,7 @@ Implement Phase 5 of the Agora project: Voice Integration. This adds push-to-tal
 
 ## Project Context
 
-Read `/mnt/project/agora-project-prompt.md` for the full project overview. Agora is at `/home/alton/projects/agora`.
+Read `/mnt/project/agora-project-prompt.md` for the full project overview. Agora is at `~/projects/agora`.
 
 **Phases 1–4 are complete.** The platform has:
 - Core engine: AgentRegistry, MessageBus, Orchestrator, AgentRuntime (114+ tests from Phase 1)
@@ -59,7 +59,7 @@ src/agora/
 
 ### Whisper STT — SERVICE EXISTS BUT NOT RUNNING
 - **Service file:** `/etc/systemd/system/whisper-stt.service`
-- **Points to:** `/home/alton/voice-services/whisper_server.py` — **FILE DOES NOT EXIST**
+- **Points to:** `~/voice-services/whisper_server.py` — **FILE DOES NOT EXIST**
 - **Whisper model cached:** `~/.cache/huggingface/hub/models--Systran--faster-whisper-large-v3`
 - **Action needed:** We need to create the Whisper STT server (FastAPI, using faster-whisper)
 
@@ -87,7 +87,7 @@ src/agora/
 ## Suggested Implementation Plan
 
 ### 5.1 — Whisper STT Service
-- Create `/home/alton/voice-services/whisper_server.py` (FastAPI + faster-whisper)
+- Create `~/voice-services/whisper_server.py` (FastAPI + faster-whisper)
 - OpenAI-compatible `POST /v1/audio/transcriptions` endpoint
 - Use the cached `faster-whisper-large-v3` model
 - Test with curl, update systemd service, start it
@@ -125,7 +125,7 @@ src/agora/
 ## Running the Project
 
 ```bash
-cd /home/alton/projects/agora
+cd /path/to/agora
 . .venv/bin/activate
 export ANTHROPIC_API_KEY="sk-ant-..."
 

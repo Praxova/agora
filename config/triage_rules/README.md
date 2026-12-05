@@ -15,7 +15,7 @@ without fear of a YAML reload wiping them.
 ```yaml
 source_type: discord              # one of the EventSourceType values
 source_instance: "<id-or-name>"   # or null for a type-wide rule
-target_agent: bluewriter-em
+target_agent: my-product-em
 classification_prompt: |
   ... multi-line prompt text; the triage agent reads this first ...
 forward_threshold: moderate       # informational; reserved for future use
@@ -29,7 +29,7 @@ notes: "short operator-facing note"
 rules:
   - source_type: discord
     source_instance: "thread-1"
-    target_agent: bluewriter-em
+    target_agent: my-product-em
     classification_prompt: |
       ...
   - source_type: discord
